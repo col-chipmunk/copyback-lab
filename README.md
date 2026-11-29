@@ -135,6 +135,7 @@ The second lazy segment is slower than the first because the adaptive logic is s
 3. Put the `never_read` and `sparse` buffers in an allow file.
 4. Run with `LCB_MODE=lazy LCB_ALLOW=allow.txt`. Compare frame times and watch for visual bugs, I/O errors and crashes. Any new fault in the log under lazy mode is a read you missed.
 5. If a buffer misbehaves, remove its name from the allow file. No rebuild needed.
+6. To compare modes in a running session, use the live toggle (hotkeys or the control file) and read the per-mode frame times from the CSV header.
 
 ## Synthetic tests
 

@@ -1,6 +1,7 @@
 # build and test output
 tests/out/
 tests/*.csv
+tests/control_cmd.txt
 *.obj
 *.exe
 *.pdb
