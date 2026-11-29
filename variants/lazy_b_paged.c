@@ -1,19 +1,18 @@
-// lazy_b_paged.c -- SKETCH. Lazy copy-back via page protection, page granularity.
+// lazy_b_paged.c -- SKETCH. Page-granular lazy copy-back with adaptive backoff. (This file is the merge of the
+// earlier lazy_b and lazy_c sketches: they had the same adaptive rule and handler, and lazy_c only added the
+// items below, so the simpler one was dropped.)
+//   * per-buffer locks (no global lock in the fault path)
+//   * adaptive fallback that PROBES again later
+//   * a fence hook: arm only when the GPU's work for this buffer has completed
+//   * lcb_flush_range for API boundaries (ReadFile/WriteFile/driver calls)
 //
-// Idea: instead of copying GPU results into the game's CPU-visible buffer after
-// every GPU write, arm the buffer's pages with PAGE_NOACCESS. If the game's CPU
-// never touches them, no copy happens. On the first CPU access, a vectored
-// exception handler does the copy for that page, re-enables access, and resumes.
-//
-// Hooks you'd wire into the translation layer:
-//   lcb_register(...)    when a buffer is created (returns -1 if rejected: copy eagerly yourself)
-//   lcb_gpu_wrote(...)   where the eager copy-back currently runs (replace it)
-//   lcb_flush(...)       before any API call that reads the buffer in-kernel
-//                        (ReadFile/WriteFile/memcpy-in-driver): kernel-mode access
-//                        returns an error instead of faulting, so flush first.
+// Adaptive rule: after each arm cycle, if more than HOT_FRACTION of pages were
+// faulted in, the buffer is "hot": copy eagerly for the next BACKOFF cycles, then
+// try lazy again (the game's access pattern can change between scenes).
 //
 // Sketch limits: cpu must be page-aligned and size a multiple of 4096 (the engine handles any
-// size); one global lock (lazy_c uses per-buffer locks); no unregister (the engine has one).
+// size); no unregister (the engine has one). lcb_register returns -1 when it rejects a buffer
+// (bad alignment/size or MAX_BUFS): the caller must then copy eagerly itself.
 
 #include <windows.h>
 #include <stdio.h>
@@ -23,81 +22,88 @@
 
 #define PAGE 4096
 #define MAX_BUFS 256
-// Adaptive rule (a rate, not a lifetime total): if at least HOT_NUM/HOT_DEN of a buffer's
-// pages were faulted in last cycle, copy eagerly for BACKOFF_CYCLES cycles, then probe lazy again.
-#define HOT_NUM 1
-#define HOT_DEN 4
+#define HOT_FRACTION_NUM 1     // hot if faulted pages >= pages * 1/4
+#define HOT_FRACTION_DEN 4
 #define BACKOFF_CYCLES 128
 
 typedef struct {
-    uint8_t *cpu;        // game-visible range (page aligned)
-    const uint8_t *gpu;  // where the GPU wrote (unified memory: shared source)
-    size_t   size;
-    uint8_t *armed;      // per-page: 1 = NOACCESS, copy pending
-    int      any_armed;  // skip VirtualProtect on the eager path when nothing is armed
-    LONG     faulted;    // pages faulted this cycle
-    LONG     eager_left; // >0: copy eagerly this many more cycles
+    uint8_t *cpu; const uint8_t *gpu; size_t size, npages;
+    uint8_t *pending;                 // 1 = page armed, copy owed
+    volatile LONG faulted;            // pages faulted this cycle
+    LONG eager_left;                  // >0: copy eagerly this many more cycles
+    int any_armed;                    // skip VirtualProtect on the eager path when nothing is armed
+    SRWLOCK lock;
 } Buf;
 
 static Buf g_bufs[MAX_BUFS];
 static int g_n;
-static SRWLOCK g_lock = SRWLOCK_INIT;
 
 int lcb_register(void *cpu, const void *gpu, size_t size) {
     if (g_n >= MAX_BUFS) { fprintf(stderr, "lazy_b: MAX_BUFS reached, buffer not managed\n"); return -1; }
     if (((uintptr_t)cpu | size) & (PAGE - 1) || !size) { fprintf(stderr, "lazy_b: needs page-aligned cpu and size multiple of 4096\n"); return -1; }
     Buf *b = &g_bufs[g_n];
-    b->cpu = cpu; b->gpu = gpu; b->size = size;
-    b->armed = calloc(size / PAGE, 1);
+    b->cpu = cpu; b->gpu = gpu; b->size = size; b->npages = size / PAGE;
+    b->pending = calloc(b->npages, 1);
+    InitializeSRWLock(&b->lock);
     return g_n++;
 }
 
-// Replaces the eager memcpy. Cheap: just flips page protection.
-void lcb_gpu_wrote(int id) {
+// Call when the GPU work that writes this buffer is KNOWN COMPLETE (fence signaled),
+// not merely submitted -- otherwise a lazily copied page may be read mid-write.
+void lcb_gpu_wrote_fenced(int id) {
     if (id < 0 || id >= g_n) return;
-    Buf *b = &g_bufs[id];
-    DWORD old;
-    size_t npages = b->size / PAGE;
-    AcquireSRWLockExclusive(&g_lock);
+    Buf *b = &g_bufs[id]; DWORD old;
+    AcquireSRWLockExclusive(&b->lock);
 
-    // Judge last cycle by how many pages the CPU actually touched.
-    if (b->faulted * HOT_DEN >= (LONG)npages * HOT_NUM && b->eager_left == 0)
+    // Evaluate last cycle's pattern.
+    if (b->faulted * HOT_FRACTION_DEN >= (LONG)b->npages * HOT_FRACTION_NUM && b->eager_left == 0)
         b->eager_left = BACKOFF_CYCLES;
     b->faulted = 0;
 
     if (b->eager_left > 0) {
         b->eager_left--;
-        if (b->any_armed) {                 // only pay for VirtualProtect if pages are still armed
+        if (b->any_armed) {
             if (!VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old))
                 fprintf(stderr, "lazy_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
-            memset(b->armed, 0, npages);
+            memset(b->pending, 0, b->npages);
             b->any_armed = 0;
         }
         memcpy(b->cpu, b->gpu, b->size);
+        // Note: while eager we can't observe faults, so "hot" is decided purely by the
+        // backoff timer; the first lazy cycle after it re-measures.
     } else if (VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old)) {
-        memset(b->armed, 1, npages);
+        memset(b->pending, 1, b->npages);
         b->any_armed = 1;
-    } else {                                // cannot arm: never believe pages are armed when they are not
+    } else {                            // cannot arm: never believe pages are armed when they are not
         fprintf(stderr, "lazy_b: VirtualProtect(NOACCESS) failed (%lu); copying eagerly\n", GetLastError());
         memcpy(b->cpu, b->gpu, b->size);
-        memset(b->armed, 0, npages);
+        memset(b->pending, 0, b->npages);
         b->any_armed = 0;
     }
-    ReleaseSRWLockExclusive(&g_lock);
+    ReleaseSRWLockExclusive(&b->lock);
 }
 
-// Call before kernel/driver code reads a buffer on the game's behalf.
-void lcb_flush(int id) {
-    if (id < 0 || id >= g_n) return;
-    Buf *b = &g_bufs[id];
-    DWORD old;
-    AcquireSRWLockExclusive(&g_lock);
-    if (!VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old))
-        fprintf(stderr, "lazy_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
-    for (size_t p = 0; p < b->size / PAGE; p++)
-        if (b->armed[p]) { memcpy(b->cpu + p*PAGE, b->gpu + p*PAGE, PAGE); b->armed[p] = 0; }
-    b->any_armed = 0;
-    ReleaseSRWLockExclusive(&g_lock);
+// Flush any owed pages overlapping [p, p+len). Call before kernel/driver reads.
+// Returns how many pages it copied (0 = nothing was owed there).
+int lcb_flush_range(int id, const void *p, size_t len) {
+    if (id < 0 || id >= g_n || !len) return 0;
+    Buf *b = &g_bufs[id]; DWORD old; int n = 0;
+    ptrdiff_t s = (const uint8_t *)p - b->cpu, e = s + (ptrdiff_t)len - 1;
+    if (e < 0) return 0;
+    if (s < 0) s = 0;
+    size_t first = (size_t)s / PAGE, last = (size_t)e / PAGE;
+    AcquireSRWLockExclusive(&b->lock);
+    for (size_t pg = first; pg <= last && pg < b->npages; pg++)
+        if (b->pending[pg]) {
+            if (!VirtualProtect(b->cpu + pg*PAGE, PAGE, PAGE_READWRITE, &old))
+                fprintf(stderr, "lazy_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
+            memcpy(b->cpu + pg*PAGE, b->gpu + pg*PAGE, PAGE);
+            b->pending[pg] = 0;
+            InterlockedIncrement(&b->faulted);
+            n++;
+        }
+    ReleaseSRWLockExclusive(&b->lock);
+    return n;
 }
 
 // A fault we did not cause: if the page is already accessible another thread handled it (retry);
@@ -109,29 +115,17 @@ static LONG retry_if_accessible(uint8_t *a) {
 }
 
 static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    if (ep->ExceptionRecord->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;   // execute (DEP) faults are never ours
-    uint8_t *addr = (uint8_t *)ep->ExceptionRecord->ExceptionInformation[1];
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    if (er->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;   // execute (DEP) faults are never ours
+    uint8_t *a = (uint8_t *)er->ExceptionInformation[1];
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];
-        if (addr < b->cpu || addr >= b->cpu + b->size) continue;
-
-        size_t p = (size_t)(addr - b->cpu) / PAGE;
-        DWORD old; int handled = 0;
-        AcquireSRWLockExclusive(&g_lock);
-        if (b->armed[p]) {
-            if (!VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &old))
-                fprintf(stderr, "lazy_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
-            memcpy(b->cpu + p*PAGE, b->gpu + p*PAGE, PAGE);  // copy only what was touched
-            b->armed[p] = 0;
-            b->faulted++;                                    // feeds the per-cycle hot rule
-            handled = 1;
-        }
-        ReleaseSRWLockExclusive(&g_lock);
-        return handled ? EXCEPTION_CONTINUE_EXECUTION : retry_if_accessible(addr);
+        if (a < b->cpu || a >= b->cpu + b->size) continue;
+        if (lcb_flush_range(i, a, 1)) return EXCEPTION_CONTINUE_EXECUTION;   // copied just the faulting page
+        return retry_if_accessible(a);
     }
-    return EXCEPTION_CONTINUE_SEARCH;          // not ours
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void lcb_init(void) { AddVectoredExceptionHandler(1, handler); }

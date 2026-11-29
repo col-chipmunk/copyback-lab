@@ -49,8 +49,7 @@ def logger(name, inc, hooks, logfile):
 
 files = {
     "t_lazy_a.c": lazy("lazy_a_whole", "../variants/lazy_a_whole.c", "lcb_gpu_wrote(id)"),
-    "t_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote(id)"),
-    "t_lazy_c.c": lazy("lazy_c_adaptive", "../variants/lazy_c_adaptive.c", "lcb_gpu_wrote_fenced(id)"),
+    "t_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote_fenced(id)"),
     "t_engine_eager.c": engine("engine_eager", "eager", False),
     "t_engine_log.c": engine("engine_log", "log", False),
     "t_engine_lazy.c": engine("engine_lazy", "lazy", False),                      # no alias: now forced eager
@@ -61,8 +60,7 @@ files = {
     "t_logger_c.c": logger("logger_c_workingset", "../variants/logger_c_workingset.c", False, "workingset_log.csv"),
     # heavier workload (harness_stress.c)
     "t_stress_lazy_a.c": lazy("lazy_a_whole", "../variants/lazy_a_whole.c", "lcb_gpu_wrote(id)", "harness_stress.c"),
-    "t_stress_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote(id)", "harness_stress.c"),
-    "t_stress_lazy_c.c": lazy("lazy_c_adaptive", "../variants/lazy_c_adaptive.c", "lcb_gpu_wrote_fenced(id)", "harness_stress.c"),
+    "t_stress_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote_fenced(id)", "harness_stress.c"),
     "t_stress_engine_eager.c": engine("engine_eager", "eager", False, "harness_stress.c"),
     "t_stress_engine_lazy.c": engine("engine_lazy", "lazy", False, "harness_stress.c"),
     "t_stress_engine_lazy_unsafe.c": engine("engine_lazy_unsafe", "lazy", False, "harness_stress.c", unsafe=True),

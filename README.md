@@ -2,7 +2,7 @@
 
 Sketches for finding and removing unnecessary GPU-to-CPU copy-back in a translation layer on unified memory.
 
-**Status: design sketches (C, Windows, x64). They compile with MSVC and pass the 23 synthetic tests in `tests/`, but have never run against a real game.** Treat them as a starting point, not a drop-in. See "Synthetic versus real testing" below for what that does and does not prove.
+**Status: design sketches (C, Windows, x64). They compile with MSVC and pass the 21 synthetic tests in `tests/`, but have never run against a real game.** Treat them as a starting point, not a drop-in. See "Synthetic versus real testing" below for what that does and does not prove.
 
 ## Background
 
@@ -19,8 +19,7 @@ The repo has two kinds of code:
 |---|---|
 | `copyback_engine.c`, `copyback_engine.h` | Combined engine: `eager` / `log` / `lazy` modes, per-buffer allowlist, page-granular tracking, periodic CSV report, any buffer size and alignment, register/unregister with slot reuse. The header is the public API |
 | `variants/lazy_a_whole.c` | Lazy copy-back, whole-buffer granularity |
-| `variants/lazy_b_paged.c` | Lazy copy-back, page granularity |
-| `variants/lazy_c_adaptive.c` | Lazy copy-back, page granularity, per-buffer locks, fence hook, adaptive backoff |
+| `variants/lazy_b_paged.c` | Lazy copy-back, page granularity, per-buffer locks, fence hook, range flush, adaptive backoff |
 | `variants/logger_a_whole.c` | Logger, whole-buffer |
 | `variants/logger_b_paged.c` | Logger, per-page, with reader-instruction histogram |
 | `variants/logger_c_workingset.c` | Logger using working-set trimming (no protection changes) |
@@ -28,9 +27,11 @@ The repo has two kinds of code:
 The `variants/` files are teaching sketches: they require a page-aligned buffer whose size is a multiple of 4096 (`lcb_register` returns -1 and says so otherwise), reject registration past 256 buffers, have no unregister, and exist to show one idea each. Only the engine handles arbitrary sizes and alignment, unregistering, and slot reuse.
 (The two earliest root-level sketches were exact duplicates of `variants/lazy_b_paged.c` and `variants/logger_a_whole.c` and were removed so they could not drift apart; they are in the git history.)
 
-## The three lazy copy-back variants in depth
+## The two lazy copy-back variants in depth
 
-All three use the same trick. When the GPU finishes writing a buffer, instead of copying, the code sets the buffer's pages to `PAGE_NOACCESS` and records that a copy is owed. If the game's CPU never touches the buffer, nothing is copied. If it does, the access faults, a vectored exception handler (`AddVectoredExceptionHandler`) performs the owed copy, restores access, and returns `EXCEPTION_CONTINUE_EXECUTION` so the faulting instruction retries as if nothing happened. The variants differ in how much they copy per fault, how they lock, and how they cope with buffers that are read heavily.
+(There used to be three. The old `lazy_b` and `lazy_c` shared the same adaptive rule and fault handler and posted near-identical numbers in every test; `lazy_c` only added per-buffer locks, the fence hook and the range flush. The simpler one was dropped and the survivor is now `lazy_b_paged.c`.)
+
+Both use the same trick. When the GPU finishes writing a buffer, instead of copying, the code sets the buffer's pages to `PAGE_NOACCESS` and records that a copy is owed. If the game's CPU never touches the buffer, nothing is copied. If it does, the access faults, a vectored exception handler (`AddVectoredExceptionHandler`) performs the owed copy, restores access, and returns `EXCEPTION_CONTINUE_EXECUTION` so the faulting instruction retries as if nothing happened. The variants differ in how much they copy per fault, how they lock, and how they cope with buffers that are read heavily.
 
 ### A. Whole-buffer (`lazy_a_whole.c`)
 
@@ -44,49 +45,34 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 
 **Use when.** The buffer is small, or you already know it is read in full whenever it is read.
 
-### B. Page-granular (`lazy_b_paged.c`)
+### B. Page-granular, adaptive (`lazy_b_paged.c`)
 
-**Mechanism.** Same arming, but with a per-page `armed` array. A fault unprotects and copies only the 4 KB page that was touched; the rest stay armed. Cost scales with what the game actually reads.
-
-**Adaptive fallback.** Each cycle it counts how many pages the CPU faulted in. If at least a quarter of the pages were touched (`HOT_NUM/HOT_DEN`), the buffer is treated as hot and copied eagerly for `BACKOFF_CYCLES` (128) cycles, then it tries lazy again. This is a per-cycle rate, not a lifetime total. (An earlier version counted total faults and flipped any buffer read once per cycle to permanent eager after 64 cycles; the synthetic tests caught that.) On the eager path it unprotects and clears the armed pages only if any are still armed, so the switch does not fault into the handler and steady-state eager cycles do not pay for `VirtualProtect`.
-
-**Strengths.** Large, sparsely read buffers (the common case for big GPU outputs) cost almost nothing. The fault path also gives you a natural place to log buffer, page and instruction address.
-
-**Weaknesses.**
-- It uses one global lock (`g_lock`) in the fault path, so unrelated buffers serialize.
-- It does not distinguish GPU-completion from submission (see C).
-- Torn reads without an alias view (see the limitations below).
-
-**Use when.** You want the best cost/complexity trade for large buffers and a quick experiment.
-
-### C. Page-granular, adaptive with probing (`lazy_c_adaptive.c`)
-
-**Mechanism.** Page-granular like B, with four changes.
+**Mechanism.** Same arming, but with a per-page `pending` array. A fault unprotects and copies only the 4 KB page that was touched; the rest stay armed. Cost scales with what the game actually reads.
 
 1. **Per-buffer locks.** The fault path locks only the buffer it belongs to, so unrelated buffers do not contend.
 2. **Fence-tied arming.** The hook is `lcb_gpu_wrote_fenced(id)`. Call it when the GPU work that writes this buffer is known complete, not merely submitted. Arming earlier lets a lazily copied page be read while the GPU is still writing it.
-3. **Adaptive backoff that re-probes.** At the start of each cycle it checks last cycle's fault count. If at least a quarter of the pages faulted (`HOT_FRACTION_NUM/DEN`), the buffer is treated as hot and copied eagerly for `BACKOFF_CYCLES` (128) cycles. After that it tries lazy again, because a game's access pattern changes between scenes. While eager, faults can't be observed, so the "hot" decision is purely timer-based and the first lazy cycle after the backoff re-measures.
+3. **Adaptive backoff that re-probes.** At the start of each cycle it checks last cycle's fault count. If at least a quarter of the pages faulted (`HOT_FRACTION_NUM/DEN`), the buffer is treated as hot and copied eagerly for `BACKOFF_CYCLES` (128) cycles, then it tries lazy again, because a game's access pattern changes between scenes. This is a per-cycle rate, not a lifetime total. (An earlier version counted total faults and flipped any buffer read once per cycle to permanent eager after 64 cycles; the synthetic tests caught that.) While eager, faults can't be observed, so the "hot" decision is purely timer-based and the first lazy cycle after the backoff re-measures. On the eager path it unprotects and clears the armed pages only if any are still armed, so steady-state eager cycles do not pay for `VirtualProtect`.
 4. **`lcb_flush_range(id, ptr, len)`.** Flushes owed pages overlapping a range. Call it before kernel or driver code reads a buffer on the game's behalf (`ReadFile`, `WriteFile`, driver calls). Kernel-mode access to a `PAGE_NOACCESS` page returns an error instead of faulting, so without this hook such calls can fail.
 
-**Strengths.** Handles buffers whose read pattern varies over time, and scales better with many buffers.
+**Strengths.** Large, sparsely read buffers (the common case for big GPU outputs) cost almost nothing, and buffers whose read pattern varies over time recover on their own. The fault path is also a natural place to log buffer, page and instruction address.
 
-**Weaknesses.** More moving parts to wire up (fence hook, flush calls). Thresholds (`1/4`, `128`) are guesses and need tuning against real traces.
+**Weaknesses.** More to wire up than A (fence hook, flush calls). Thresholds (`1/4`, `128`) are guesses and need tuning against real traces. Torn reads without an alias view (see the limitations below).
 
-**Use when.** You are going past experiments and want behavior that survives scene changes.
+**Use when.** Large buffers, sparse reads, and behavior that must survive scene changes.
 
 ### Comparison
 
-| | A: whole-buffer | B: page-granular | C: adaptive |
-|---|---|---|---|
-| Copy per fault | whole buffer | 1 page | 1 page |
-| Bookkeeping | 1 flag | per-page array | per-page array + counters |
-| Locking | per buffer | one global lock | per buffer |
-| Hot-buffer handling | none | eager for 128 cycles when 1/4 of pages fault, then re-probe | same rule as B |
-| Waits for GPU completion | no | no | yes (fence hook) |
-| Kernel-read flush | whole buffer | none (add one) | range flush |
-| Best for | small, all-or-nothing | large, sparse | long sessions, varied scenes |
+| | A: whole-buffer | B: page-granular, adaptive |
+|---|---|---|
+| Copy per fault | whole buffer | 1 page |
+| Bookkeeping | 1 flag | per-page array + counters |
+| Locking | per buffer | per buffer |
+| Hot-buffer handling | none | eager for 128 cycles when 1/4 of pages fault, then re-probe |
+| Waits for GPU completion | no | yes (fence hook) |
+| Kernel-read flush | whole buffer | range flush |
+| Best for | small, all-or-nothing | large, sparse, varied scenes |
 
-## Limitations common to all three
+## Limitations common to both
 
 - **Torn reads.** The handler unprotects a page and then copies into it, so a second thread can read a half-copied page in that window. The fix is to copy through a second mapped view of the same memory while the game's view is still `PAGE_NOACCESS`, then unprotect. `copyback_engine.c` supports this via its `alias` argument, but it requires the game's buffers to be backed by a section (`CreateFileMapping`). Plain `VirtualAlloc` memory cannot be aliased this way.
 - **Kernel-side reads fail instead of faulting.** Use the flush hooks at API boundaries, as above.
@@ -159,8 +145,7 @@ Results from one run (Windows 11, `us` = microseconds per cycle; plain eager mem
 | Variant | T1 wrong | Armed after 1 touch | T3a sparse | T3b never read | T4 hot | T5 wrong reads |
 |---|---|---|---|---|---|---|
 | lazy_a (whole) | 0 | 0 / 64 | 72 us | 1.5 us | 72 us | 213 |
-| lazy_b (paged) | 0 | 63 / 64 | 5.4 us, stayed lazy | 1.5 us | 6.9 us | 113 |
-| lazy_c (adaptive) | 0 | 63 / 64 | 5.9 us, stayed lazy | 1.5 us | 6.8 us | 108 |
+| lazy_b (paged, adaptive) | 0 | 63 / 64 | 5.9 us, stayed lazy | 1.5 us | 6.8 us | 108 |
 | engine, lazy, no alias (unsafe override) | 0 | 63 / 64 | 6.3 us | 1.4 us | 8.2 us | 115 |
 | engine, lazy, alias view | 0 | 63 / 64 | 5.0 us | 1.3 us | 6.5 us | **0** |
 | engine, log mode | 0 | 63 / 64 | 73 us | 73 us | 257 us | 0 |
@@ -170,9 +155,9 @@ Log mode is slow by design: it copies eagerly and also re-arms every cycle and t
 What the tests showed:
 
 - **Correctness holds**, including a late read after 20000 unread cycles (no stale data).
-- **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in roughly 100 to 250 of 20000 cycles in this run (counts vary from run to run; one earlier run of `lazy_b` saw 1). With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
+- **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in roughly 100 to 250 of 20000 cycles in this run (counts vary from run to run; an earlier run of a since-merged sketch saw as few as 1). With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
 - **A fault is expensive, about 50 us here**, which is ten times a 256 KB memcpy. Lazy wins when a buffer is rarely read or very large, and loses when it is read every cycle. Never-read buffers cost about 1.5 us per cycle, so the saving on those is real.
-- **Two perf bugs were found and fixed.** `lazy_b` counted total faults, so a buffer read once per cycle went permanently eager after 64 cycles (T3a: 54 us instead of 5 us). And the eager path in `lazy_b`, `lazy_c` and the engine called `VirtualProtect` every cycle even when nothing was armed, costing about 50 us instead of 5 us on hot buffers (T4 dropped from about 54 us to about 7 us after skipping it when nothing is armed). Both fixes are measured in the table above.
+- **Two perf bugs were found and fixed.** The old `lazy_b` counted total faults, so a buffer read once per cycle went permanently eager after 64 cycles (T3a: 54 us instead of 5 us). And the eager path in both old paged sketches and the engine called `VirtualProtect` every cycle even when nothing was armed, costing about 50 us instead of 5 us on hot buffers (T4 dropped from about 54 us to about 7 us after skipping it when nothing is armed). Both fixes are measured in the table above.
 - **`logger_b` was exact**: 500 read faults and 50 write faults on the watched buffer (one per cycle, since the CSV counts faulted pages per cycle), 1 page read, 1 page written, the same reader address 500 times, and zero for the untouched buffer. `logger_a` also got the reads right but showed 0 writes, because the first read disarms the whole buffer, so use `logger_b` when writes matter.
 - **`logger_c` is a coarse cross-check**: it found the one touched page and nothing in the untouched buffer, but it also reports an upper bound only, with no read/write split or instruction address.
 
@@ -186,8 +171,7 @@ Bugs these tests caught and that are now fixed: the engine's no-alias lazy path 
 |---|---|---|---|---|
 | engine, eager (baseline) | 0 | 7.71 ms | 8.12 ms | 11.2 / 13.9 ms |
 | lazy_a (whole) | 2,696,906 (39%) | 10.31 ms | 13.25 ms | 15.9 / 16.5 ms |
-| lazy_b (paged) | 5,148 | 2.35 ms | 4.25 ms | 11.5 / 50.2 ms |
-| lazy_c (adaptive) | 3,803 | 2.11 ms | 3.78 ms | 11.2 / 39.3 ms |
+| lazy_b (paged, adaptive) | 3,803 | 2.11 ms | 3.78 ms | 11.2 / 39.3 ms |
 | engine, lazy, no alias, `LCB_ALLOW_UNSAFE_LAZY=1` | 1,049 | 2.56 ms | 4.52 ms | 11.8 / 73.1 ms |
 | engine, lazy, no alias (default: stays eager) | 0 | 7.53 ms | 8.10 ms | 10.8 / 12.1 ms |
 | engine, lazy, alias view | **0** | **0.90 ms** | **3.32 ms** | **7.0** / 43.5 ms |
@@ -213,9 +197,9 @@ powershell -File tests/run_all.ps1    # builds with MSVC, runs every test with a
 
 `run_all.ps1` exits non-zero if a build fails (old executables are deleted first, so a failed build can never run stale code), a test fails, or a test times out. A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the same thing on `windows-latest`.
 
-How the pass/fail rules work: every harness returns a failing exit code on a wrong answer. Correctness (T1/T3/T4, stale data on never-read buffers, odd sizes, foreign faults) is asserted for everything. Variants that claim to be race-free (eager, alias-view lazy, log mode, the toggle and chaos builds) must also read **zero** wrong pages under concurrency. The deliberately racy sketches (`lazy_a/b/c`, and the engine with `LCB_ALLOW_UNSAFE_LAZY=1`) report their wrong-read counts but are not asserted on them, because the race is the documented reason not to use them.
+How the pass/fail rules work: every harness returns a failing exit code on a wrong answer. Correctness (T1/T3/T4, stale data on never-read buffers, odd sizes, foreign faults) is asserted for everything. Variants that claim to be race-free (eager, alias-view lazy, log mode, the toggle and chaos builds) must also read **zero** wrong pages under concurrency. The deliberately racy sketches (`lazy_a/b`, and the engine with `LCB_ALLOW_UNSAFE_LAZY=1`) report their wrong-read counts but are not asserted on them, because the race is the documented reason not to use them.
 
-What the 23 tests cover: per-variant correctness, granularity, cost and a two-thread race (`t_lazy_*`, `t_engine_*`); the 133 MB four-thread stress run (`t_stress_*`); live toggling under load (`t_toggle_engine`); a chaos run with random mode flips every 1 to 3 ms plus random scene changes over 23 million verified reads (`t_fuzz_engine`); control-file switching including near-miss words (`t_control`); loggers with known workloads (`t_logger_*`); and the edge cases in `t_edge` (kernel-side `ReadFile`/`WriteFile`, game writes, odd sizes, unaligned buffers, foreign exceptions, page-straddling reads, allowlist, CSV verdicts, log-mode hooks, unregister, slot reuse, concurrent dumps with a reader checking the CSV is never torn, a 128 MB buffer) and `t_edge_overflow` (registering past `MAX_BUFS`).
+What the 21 tests cover: per-variant correctness, granularity, cost and a two-thread race (`t_lazy_*`, `t_engine_*`); the 133 MB four-thread stress run (`t_stress_*`); live toggling under load (`t_toggle_engine`); a chaos run with random mode flips every 1 to 3 ms plus random scene changes over 23 million verified reads (`t_fuzz_engine`); control-file switching including near-miss words (`t_control`); loggers with known workloads (`t_logger_*`); and the edge cases in `t_edge` (kernel-side `ReadFile`/`WriteFile`, game writes, odd sizes, unaligned buffers, foreign exceptions, page-straddling reads, allowlist, CSV verdicts, log-mode hooks, unregister, slot reuse, concurrent dumps with a reader checking the CSV is never torn, a 128 MB buffer) and `t_edge_overflow` (registering past `MAX_BUFS`).
 
 **Not covered by any test:** the hotkeys, the `VirtualProtect` failure fallback, 32-bit builds, more than one process, anti-cheat, real GPU/driver behavior, and any real game. See the next section for why that last gap matters most.
 

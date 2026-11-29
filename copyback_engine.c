@@ -1,6 +1,6 @@
 // copyback_engine.c -- comprehensive version (API in copyback_engine.h; synthetic-tested, never run in a real game).
 // Combines: logger_b (page-granular observation + RIP histogram + periodic dump),
-//           lazy_c (page-granular lazy copy-back, adaptive backoff, flush API),
+//           lazy_b (page-granular lazy copy-back, adaptive backoff, flush API),
 //           plus a runtime mode switch, a per-buffer allowlist, and race-free copying
 //           through an optional alias view.
 //
