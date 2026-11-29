@@ -2,12 +2,106 @@
 
 Sketches for finding and removing unnecessary GPU-to-CPU copy-back in a translation layer on unified memory.
 
-**Status: untested design sketches (C, Windows). Not compiled or run.**
+**Status: untested design sketches (C, Windows). Not compiled or run.** Treat them as a starting point, not a drop-in.
 
-- `copyback_engine.c` - combined engine: eager / log / lazy modes, per-buffer allowlist, page-granular tracking, periodic CSV report.
-- `variants/` - the pieces: lazy copy-back (whole-buffer, paged, adaptive) and loggers (whole-buffer, paged, working-set).
-- `lazy_copyback.c`, `copyback_logger.c` - the first two sketches.
+## Background
 
-Suggested use: run in `log` mode over varied play, read the CSV, allowlist buffers that are never or rarely read, then try `lazy` mode.
+A runtime that emulates discrete-GPU semantics copies whatever the GPU wrote back into the game's CPU-visible buffers, in case the game's CPU reads it. On unified memory that copy is often pure overhead. If the game never reads a buffer, the copy-back for it can go. The difficulty is knowing which buffers are never read, and doing so safely.
 
-Known limits: PAGE_NOACCESS breaks kernel-side reads (use the flush hook); the alias-view option is needed to avoid a read-during-copy race; anti-cheat may object to the exception handler.
+The repo has two kinds of code:
+
+- **Loggers** keep the existing copy-back and only observe which buffers the CPU reads. They cannot break anything.
+- **Lazy copy-back** skips the copy and does it only when the CPU actually touches the data.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `copyback_engine.c` | Combined engine: `eager` / `log` / `lazy` modes, per-buffer allowlist, page-granular tracking, periodic CSV report |
+| `variants/lazy_a_whole.c` | Lazy copy-back, whole-buffer granularity |
+| `variants/lazy_b_paged.c` | Lazy copy-back, page granularity |
+| `variants/lazy_c_adaptive.c` | Lazy copy-back, page granularity, per-buffer locks, fence hook, adaptive backoff |
+| `variants/logger_a_whole.c` | Logger, whole-buffer |
+| `variants/logger_b_paged.c` | Logger, per-page, with reader-instruction histogram |
+| `variants/logger_c_workingset.c` | Logger using working-set trimming (no protection changes) |
+| `lazy_copyback.c`, `copyback_logger.c` | The first sketches (same designs as `lazy_b_paged.c` and `logger_a_whole.c`) |
+
+## The three lazy copy-back variants in depth
+
+All three use the same trick. When the GPU finishes writing a buffer, instead of copying, the code sets the buffer's pages to `PAGE_NOACCESS` and records that a copy is owed. If the game's CPU never touches the buffer, nothing is copied. If it does, the access faults, a vectored exception handler (`AddVectoredExceptionHandler`) performs the owed copy, restores access, and returns `EXCEPTION_CONTINUE_EXECUTION` so the faulting instruction retries as if nothing happened. The variants differ in how much they copy per fault, how they lock, and how they cope with buffers that are read heavily.
+
+### A. Whole-buffer (`lazy_a_whole.c`)
+
+**Mechanism.** `lcb_gpu_wrote(id)` protects the entire buffer and sets a single `pending` flag. The first fault on any page calls `lcb_flush(id)`, which unprotects the whole buffer and copies all of it.
+
+**Strengths.** Smallest and simplest. One flag per buffer, one lock per buffer, no per-page bookkeeping. Good for small buffers that the game reads all-or-nothing.
+
+**Weaknesses.**
+- A single touched byte costs a full-buffer copy. For a large buffer that is read sparsely, this can be as expensive as eager copy-back plus the fault.
+- No adaptive behavior: a hot buffer faults and copies every cycle.
+
+**Use when.** The buffer is small, or you already know it is read in full whenever it is read.
+
+### B. Page-granular (`lazy_b_paged.c`)
+
+**Mechanism.** Same arming, but with a per-page `armed` array. A fault unprotects and copies only the 4 KB page that was touched; the rest stay armed. Cost scales with what the game actually reads.
+
+**Adaptive fallback.** A per-buffer fault counter increments on every fault. Past `EAGER_AFTER_FAULTS` (64), the buffer is flagged `eager` and switches to plain eager copying from then on.
+
+**Strengths.** Large, sparsely read buffers (the common case for big GPU outputs) cost almost nothing. The fault path also gives you a natural place to log buffer, page and instruction address.
+
+**Weaknesses.**
+- The fallback is one-way. A buffer that was hot during one scene stays eager even if later scenes never read it.
+- It uses one global lock (`g_lock`) in the fault path, so unrelated buffers serialize.
+- It reads buffer state without distinguishing GPU-completion from submission (see C).
+- Known wart: when a buffer is flagged `eager`, `lcb_gpu_wrote` copies without first unprotecting pages that may still be armed. The `memcpy` then faults into the handler once, which copies and continues, so the result is correct but wasteful for that one cycle. `copyback_engine.c` unprotects first.
+
+**Use when.** You want the best cost/complexity trade for large buffers and a quick experiment.
+
+### C. Page-granular, adaptive with probing (`lazy_c_adaptive.c`)
+
+**Mechanism.** Page-granular like B, with four changes.
+
+1. **Per-buffer locks.** The fault path locks only the buffer it belongs to, so unrelated buffers do not contend.
+2. **Fence-tied arming.** The hook is `lcb_gpu_wrote_fenced(id)`. Call it when the GPU work that writes this buffer is known complete, not merely submitted. Arming earlier lets a lazily copied page be read while the GPU is still writing it.
+3. **Adaptive backoff that re-probes.** At the start of each cycle it checks last cycle's fault count. If at least a quarter of the pages faulted (`HOT_FRACTION_NUM/DEN`), the buffer is treated as hot and copied eagerly for `BACKOFF_CYCLES` (128) cycles. After that it tries lazy again, because a game's access pattern changes between scenes. While eager, faults can't be observed, so the "hot" decision is purely timer-based and the first lazy cycle after the backoff re-measures.
+4. **`lcb_flush_range(id, ptr, len)`.** Flushes owed pages overlapping a range. Call it before kernel or driver code reads a buffer on the game's behalf (`ReadFile`, `WriteFile`, driver calls). Kernel-mode access to a `PAGE_NOACCESS` page returns an error instead of faulting, so without this hook such calls can fail.
+
+**Strengths.** Handles buffers whose read pattern varies over time, and scales better with many buffers.
+
+**Weaknesses.** More moving parts to wire up (fence hook, flush calls). Thresholds (`1/4`, `128`) are guesses and need tuning against real traces.
+
+**Use when.** You are going past experiments and want behavior that survives scene changes.
+
+### Comparison
+
+| | A: whole-buffer | B: page-granular | C: adaptive |
+|---|---|---|---|
+| Copy per fault | whole buffer | 1 page | 1 page |
+| Bookkeeping | 1 flag | per-page array | per-page array + counters |
+| Locking | per buffer | one global lock | per buffer |
+| Hot-buffer handling | none | one-way eager after 64 faults | eager for 128 cycles, then re-probe |
+| Waits for GPU completion | no | no | yes (fence hook) |
+| Kernel-read flush | whole buffer | none (add one) | range flush |
+| Best for | small, all-or-nothing | large, sparse | long sessions, varied scenes |
+
+## Limitations common to all three
+
+- **Torn reads.** The handler unprotects a page and then copies into it, so a second thread can read a half-copied page in that window. The fix is to copy through a second mapped view of the same memory while the game's view is still `PAGE_NOACCESS`, then unprotect. `copyback_engine.c` supports this via its `alias` argument, but it requires the game's buffers to be backed by a section (`CreateFileMapping`). Plain `VirtualAlloc` memory cannot be aliased this way.
+- **Kernel-side reads fail instead of faulting.** Use the flush hooks at API boundaries, as above.
+- **Interference.** Games and anti-cheat sometimes install their own vectored handlers or watch page protections. Priority 1 puts this handler first, but it can still conflict. Do not use it where anti-cheat is active.
+- **Large pages** cannot be protected at 4 KB granularity.
+- **Fault cost.** Each fault costs a few microseconds. That is fine for rare reads and a regression for buffers read every frame.
+- **Coverage.** A buffer unread in one test run may be read in a menu, a save, or a rare scene. Run a logger across varied play before enabling any lazy mode.
+
+## Recommended workflow
+
+1. Run `copyback_engine.c` with `LCB_MODE=log` over varied play. Read the CSV. Each buffer gets a verdict: `never_read`, `sparse` or `hot`.
+2. Open each reader instruction address in Ghidra (image base + RVA) to confirm what the game is doing with it.
+3. Put the `never_read` and `sparse` buffers in an allow file.
+4. Run with `LCB_MODE=lazy LCB_ALLOW=allow.txt`. Compare frame times and watch for visual bugs, I/O errors and crashes. Any new fault in the log under lazy mode is a read you missed.
+5. If a buffer misbehaves, remove its name from the allow file. No rebuild needed.
+
+## License
+
+MIT. See `LICENSE`.
