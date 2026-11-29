@@ -223,6 +223,9 @@ int main(void) {
       HANDLE rd_th = CreateThread(NULL, 0, filereader, NULL, 0, NULL);
       WaitForMultipleObjects(3, th, TRUE, 60000);
       g_dump_stop = 1; WaitForSingleObject(rd_th, 5000);
+      // While the reader held the CSV open a rename may legitimately fail and leave the fresh report in .tmp
+      // (as it would if the user had the file open in a viewer). Once contention stops, one more dump must clean up.
+      lcb_dump("edge_dump.csv");
       int tmp_left = GetFileAttributesA("edge_dump.csv.tmp") != INVALID_FILE_ATTRIBUTES;
       report("E16 concurrent dumps never produce a torn CSV and leave no .tmp", g_torn == 0 && g_reads_ok > 0 && !tmp_left,
              "reader saw %ld complete files, torn=%ld, tmp left behind=%d", g_reads_ok, g_torn, tmp_left); }

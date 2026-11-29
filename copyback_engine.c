@@ -389,8 +389,12 @@ void lcb_dump(const char *path) {
             if (rips[i][s].rip)
                 fprintf(f, "%s,0x%llx,%llu\n", g_bufs[i].name, rips[i][s].rip, rips[i][s].hits);
     fclose(f);
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))   // atomic-ish: never a torn CSV
-        fprintf(stderr, "copyback_engine: cannot replace %s (%lu)\n", path, GetLastError());
+    // Atomic-ish replace: never a torn CSV. If something holds the CSV open (a viewer, Excel), the rename fails
+    // with a sharing violation; retry briefly, and if it is still locked keep the fresh report in <path>.tmp.
+    BOOL moved = FALSE;
+    for (int tries = 0; tries < 20 && !(moved = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)); tries++) Sleep(5);
+    if (!moved)
+        fprintf(stderr, "copyback_engine: %s is locked (%lu); the latest report is in %s\n", path, GetLastError(), tmp);
     ReleaseSRWLockExclusive(&g_dump_lock);
 }
 
