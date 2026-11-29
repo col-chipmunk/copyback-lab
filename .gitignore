@@ -1,0 +1,7 @@
+# build and test output
+tests/out/
+tests/*.csv
+*.obj
+*.exe
+*.pdb
+*.ilk

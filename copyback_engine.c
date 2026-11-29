@@ -104,6 +104,10 @@ int lcb_register(const char *name, void *cpu, void *alias, const void *gpu, size
 
 /* ---- helpers (lock held) ------------------------------------------------ */
 static void copy_page(Buf *b, size_t p) {
+    if (!b->alias) {                       // no second view: the page must be writable to copy into it,
+        DWORD o;                           // otherwise memcpy faults inside the handler (and deadlocks
+        VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &o);   // on the buffer lock)
+    }
     uint8_t *dst = (b->alias ? b->alias : b->cpu) + p*PAGE;
     memcpy(dst, b->gpu + p*PAGE, PAGE);
 }

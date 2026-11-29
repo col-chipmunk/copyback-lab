@@ -1,0 +1,54 @@
+"""Generates the thin t_*.c wrappers: each includes one variant, maps its API onto the
+harness macros, then includes the harness. Run from the tests/ directory."""
+
+LAZY_REG = '#define REG(n,c,a,g,s) lcb_register(c,g,s)'
+ENG_REG = '#define REG(n,c,a,g,s) lcb_register(n,c,a,g,s)'
+
+
+def lazy(name, inc, gpu_wrote):
+    return f'''#include "{inc}"
+#define V_NAME "{name}"
+{LAZY_REG}
+#define GPU_WROTE(id) {gpu_wrote}
+#define USE_ALIAS 0
+#define INIT() lcb_init()
+#include "harness_lazy.c"
+'''
+
+
+def engine(name, mode, alias):
+    return f'''#include "../copyback_engine.c"
+#define V_NAME "{name}"
+{ENG_REG}
+#define GPU_WROTE(id) lcb_on_gpu_write(id)
+#define USE_ALIAS {1 if alias else 0}
+#define INIT() (_putenv("LCB_MODE={mode}"), _putenv("LCB_LOG=log_{name}.csv"), lcb_init())
+#include "harness_lazy.c"
+'''
+
+
+def logger(name, inc, hooks, logfile):
+    return f'''#include "{inc}"
+#define V_NAME "{name}"
+{'#define LOGGER_HOOKS 1' if hooks else ''}
+#define LOG_FILE "{logfile}"
+#include "harness_logger.c"
+'''
+
+
+files = {
+    "t_lazy_a.c": lazy("lazy_a_whole", "../variants/lazy_a_whole.c", "lcb_gpu_wrote(id)"),
+    "t_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote(id)"),
+    "t_lazy_c.c": lazy("lazy_c_adaptive", "../variants/lazy_c_adaptive.c", "lcb_gpu_wrote_fenced(id)"),
+    "t_engine_eager.c": engine("engine_eager", "eager", False),
+    "t_engine_log.c": engine("engine_log", "log", False),
+    "t_engine_lazy.c": engine("engine_lazy", "lazy", False),
+    "t_engine_lazy_alias.c": engine("engine_lazy_alias", "lazy", True),
+    "t_logger_a.c": logger("logger_a_whole", "../variants/logger_a_whole.c", True, "out_logger_a.csv"),
+    "t_logger_b.c": logger("logger_b_paged", "../variants/logger_b_paged.c", True, "out_logger_b.csv"),
+    "t_logger_c.c": logger("logger_c_workingset", "../variants/logger_c_workingset.c", False, "workingset_log.csv"),
+}
+for fn, body in files.items():
+    with open(fn, "w", newline="\n") as f:
+        f.write(body)
+    print("wrote", fn)

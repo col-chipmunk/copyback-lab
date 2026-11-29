@@ -2,7 +2,7 @@
 
 Sketches for finding and removing unnecessary GPU-to-CPU copy-back in a translation layer on unified memory.
 
-**Status: untested design sketches (C, Windows). Not compiled or run.** Treat them as a starting point, not a drop-in.
+**Status: design sketches (C, Windows). They compile with MSVC and pass the synthetic tests in `tests/`, but have never run against a real game.** Treat them as a starting point, not a drop-in.
 
 ## Background
 
@@ -101,6 +101,41 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 3. Put the `never_read` and `sparse` buffers in an allow file.
 4. Run with `LCB_MODE=lazy LCB_ALLOW=allow.txt`. Compare frame times and watch for visual bugs, I/O errors and crashes. Any new fault in the log under lazy mode is a read you missed.
 5. If a buffer misbehaves, remove its name from the allow file. No rebuild needed.
+
+## Synthetic tests
+
+`tests/` has a harness that plays both sides: a fake GPU writes known byte patterns into a "GPU" buffer, the runtime hook is called, and "game" threads read the CPU-visible buffer. Build with `tests\build.bat` (MSVC x64; `python tests/gen_wrappers.py` regenerates the thin `t_*.c` wrappers). It uses a 256 KB buffer (64 pages), so absolute numbers say little about a real game's multi-megabyte buffers. They show relative behavior only.
+
+| Test | What it checks |
+|---|---|
+| T1 | Data is correct on random reads across 2000 cycles |
+| T2 | How many pages stay armed after one page is touched (granularity) |
+| T3a / T3b | Cost when one page is read per cycle / when the buffer is never read (and no stale data later) |
+| T4 | Cost when every page is read every cycle (hot buffer) |
+| T5 | Two threads read the same page the instant it is published (torn-read race) |
+
+Results from one run (Windows 11, `us` = microseconds per cycle; plain eager memcpy of the buffer was about 5 us):
+
+| Variant | T1 wrong | Armed after 1 touch | T3a sparse | T3b never read | T4 hot | T5 wrong reads |
+|---|---|---|---|---|---|---|
+| lazy_a (whole) | 0 | 0 / 64 | 73 us | 1.9 us | 75 us | 264 |
+| lazy_b (paged) | 0 | 63 / 64 | 54 us, **went eager** | 1.6 us | 53 us | 1 |
+| lazy_c (adaptive) | 0 | 63 / 64 | 5.5 us, stayed lazy | 1.5 us | 54 us | 101 |
+| engine, lazy, no alias | 0 | 63 / 64 | 6.2 us | 1.5 us | 55 us | 99 |
+| engine, lazy, alias view | 0 | 63 / 64 | 4.9 us | 1.2 us | 9.8 us | **0** |
+| engine, log mode | 0 | 63 / 64 | 75 us | 71 us | 272 us | 0 |
+
+What the tests showed:
+
+- **Correctness holds**, including a late read after 20000 unread cycles (no stale data).
+- **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in 1 to 264 of 20000 cycles, depending on the variant. With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
+- **A fault is expensive, about 50 us here**, which is ten times a 256 KB memcpy. Lazy wins when a buffer is rarely read or very large, and loses when it is read every cycle. Never-read buffers cost about 1.5 us per cycle, so the saving on those is real.
+- **`lazy_b`'s fallback is a bug in practice.** It counts total faults, not a rate, so a buffer read once per cycle goes permanently eager after 64 cycles. `lazy_c`'s hot-fraction rule with a timed backoff does not have this problem.
+- **The eager path in `lazy_b`/`lazy_c` costs about 50 us per cycle** (versus about 5 us for a plain copy), which I suspect is the `VirtualProtect` call made every cycle even when nothing is armed. I haven't isolated it. Tracking an "anything armed" flag would likely fix it.
+- **`logger_b` was exact**: 500 reads and 50 writes on the watched buffer, 1 page read, 1 page written, the same reader address 500 times, and zero for the untouched buffer. `logger_a` also got the reads right but showed 0 writes, because the first read disarms the whole buffer, so use `logger_b` when writes matter.
+- **`logger_c` is a coarse cross-check**: it found the one touched page and nothing in the untouched buffer, but it also reports an upper bound only, with no read/write split or instruction address.
+
+Bugs these tests caught and that are now fixed: the engine's no-alias lazy path deadlocked (it copied into a page that was still `PAGE_NOACCESS`, faulting inside its own handler), and `logger_c` marked every page as touched at start because it checked residency before trimming.
 
 ## License
 

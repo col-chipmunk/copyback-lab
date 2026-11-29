@@ -28,6 +28,7 @@
 typedef struct {
     uint8_t *cpu; size_t size, npages;
     uint8_t *seen;              // page ever observed back in the working set
+    uint8_t *trimmed;           // page has been trimmed at least once (only then is Valid meaningful)
     PSAPI_WORKING_SET_EX_INFORMATION *info;
     LONG64 first_touch_ms;      // -1 = never
 } Buf;
@@ -41,6 +42,7 @@ int lcb_register(void *cpu, size_t size) {
     Buf *b = &g_bufs[g_n];
     b->cpu = cpu; b->size = size; b->npages = size / PAGE; b->first_touch_ms = -1;
     b->seen = calloc(b->npages, 1);
+    b->trimmed = calloc(b->npages, 1);
     b->info = calloc(b->npages, sizeof *b->info);
     return g_n++;
 }
@@ -63,11 +65,13 @@ static DWORD WINAPI poller(LPVOID arg) {
             if (!QueryWorkingSetEx(proc, b->info, (DWORD)(b->npages * sizeof *b->info))) continue;
             for (size_t p = 0; p < b->npages; p++) {
                 int valid = b->info[p].VirtualAttributes.Valid;
-                if (valid && !b->seen[p]) {          // came back: touched
+                if (!b->trimmed[p]) {                // first sight: trim, don't judge yet
+                    trim(b, p); b->trimmed[p] = 1;   // (pages start resident, so Valid here means nothing)
+                } else if (valid && !b->seen[p]) {   // trimmed earlier and now back: touched
                     b->seen[p] = 1;
                     if (b->first_touch_ms < 0) b->first_touch_ms = (LONG64)(GetTickCount64() - g_t0);
                 }
-                if (!b->seen[p]) trim(b, p);         // keep trimming pages still untouched
+                if (!b->seen[p] && b->trimmed[p] && valid) trim(b, p);  // defensive: re-trim if it came back unseen
             }
         }
         Sleep(POLL_MS);
