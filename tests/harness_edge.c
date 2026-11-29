@@ -83,7 +83,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);               // a crash must not eat the output
     // allowlist: everything except e8_excluded
     { FILE *f = fopen("edge_allow.txt", "w");
-      fputs("e1\ne2\ne3\ne4\ne7\ne8_allowed\ne10\ne11\ne14\nv_never\nv_hot\nv_sparse\nhooks_buf\ne15\ne17_small\n", f); fclose(f); }
+      fputs("e1\ne2\ne3\ne4\ne7\ne8_allowed\ne10\ne11\ne14\nv_never\nv_hot\nv_sparse\nhooks_buf\ne15\ne17_small\ne18\n", f); fclose(f); }
     _putenv("LCB_MODE=lazy"); _putenv("LCB_ALLOW=edge_allow.txt"); _putenv("LCB_LOG=edge_log.csv");
     lcb_init();
     printf("=== engine edge cases ===\n");
@@ -236,6 +236,25 @@ int main(void) {
       long long cy, rd_; char v[64]; int f = csv_row("edge_log.csv", "e17_small", &cy, &rd_, v, sizeof v);
       report("E17 sub-page allowlisted buffer: stays eager, correct, and is labelled too_small",
              f && !strcmp(v, "eager(too_small)") && rd(&s, 0) == 0x37 && rd(&s, 99) == 0x37, "verdict=%s first=0x%02x last=0x%02x", v, rd(&s, 0), rd(&s, 99)); }
+
+    // E18: VirtualProtect failure. The game-visible range has a reserved-but-uncommitted second page, so protecting the
+    // whole range fails (ERROR_INVALID_ADDRESS). The copy goes to a separate, fully committed alias, so the engine can
+    // still copy. It must (a) not believe pages are armed, (b) fall back to a real eager copy in lazy mode, and
+    // (c) say "unobservable" in log mode instead of reporting a buffer it could not watch as "never read".
+    { uint8_t *base = VirtualAlloc(NULL, 2 * PG, MEM_RESERVE, PAGE_READWRITE); VirtualAlloc(base, PG, MEM_COMMIT, PAGE_READWRITE);
+      uint8_t *alias = VirtualAlloc(NULL, 2 * PG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      uint8_t *gpu = VirtualAlloc(NULL, 2 * PG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      memset(gpu, 0x55, 2 * PG); memset(alias, 0xEE, 2 * PG);
+      int id = lcb_register("e18", base, alias, gpu, 2 * PG);
+      lcb_on_gpu_write(id);                                         // lazy mode: arming fails, must copy now
+      Buf *b = &g_bufs[id];
+      report("E18a lazy mode, arming fails: nothing marked armed, fallback copied the data",
+             b->arm_failed >= 1 && !b->any_armed && alias[0] == 0x55 && alias[2 * PG - 1] == 0x55,
+             "arm_failed=%d any_armed=%d first=0x%02x last=0x%02x (0xEE = stale)", b->arm_failed, b->any_armed, alias[0], alias[2 * PG - 1]);
+      lcb_set_mode(M_LOG); lcb_on_gpu_write(id); lcb_dump("edge_log.csv"); lcb_set_mode(M_LAZY);
+      long long cy, rd_; char v[64]; int f = csv_row("edge_log.csv", "e18", &cy, &rd_, v, sizeof v);
+      report("E18b log mode, arming fails: verdict says unobservable, not never_read",
+             f && !strcmp(v, "unobservable(VirtualProtect_failed)"), "verdict=%s", v); }
 
     // E14: scale -- 128 MB, never read
     { size_t sz = 128u << 20; EB b = eb("e14", sz); fillpages(&b, 80);
