@@ -1,0 +1,249 @@
+// copyback_engine.c -- SKETCH, untested. Comprehensive version.
+// Combines: logger_b (page-granular observation + RIP histogram + periodic dump),
+//           lazy_c (page-granular lazy copy-back, adaptive backoff, flush API),
+//           plus a runtime mode switch, a per-buffer allowlist, and race-free copying
+//           through an optional alias view.
+//
+// MODES (env LCB_MODE):
+//   eager  (default) passthrough: copy every time, no protection, zero risk
+//   log    copy eagerly (data always right) but arm pages to record who reads what
+//   lazy   skip the copy; arm pages, copy a page only when the CPU touches it
+//
+// OTHER ENV:
+//   LCB_ALLOW=<file>   in lazy mode, only buffers whose name appears (one per line)
+//                      are lazy; the rest stay eager. Build this from a log run.
+//   LCB_LOG=<path>     CSV output (default copyback_log.csv), rewritten every 30 s
+//
+// SINGLE HOOK: replace the runtime's copy-back with lcb_on_gpu_write(id). It performs
+// the copy itself according to the mode. (If the runtime's copy is more than a plain
+// memcpy, use lcb_before_copyback/lcb_after_copyback in log mode instead.)
+//
+// RACE-FREE COPY: if the game's buffer is backed by a section (CreateFileMapping),
+// map a second view and pass it as `alias` to lcb_register. The handler then copies
+// through the alias while the game's view is still NOACCESS, and only unprotects
+// afterwards, so another thread can never read a half-copied page. With alias==NULL
+// it falls back to unprotect-then-copy, which has a small window; fine for logging,
+// avoid for lazy mode on multi-threaded readers.
+
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PAGE 4096
+#define MAX_BUFS 256
+#define RIP_SLOTS 8
+#define HOT_NUM 1
+#define HOT_DEN 4
+#define BACKOFF_CYCLES 128
+#define DUMP_INTERVAL_MS 30000
+
+typedef enum { M_EAGER, M_LOG, M_LAZY } Mode;
+typedef struct { uint64_t rip, hits; } RipSlot;
+
+typedef struct {
+    char name[48];
+    uint8_t *cpu;            // the game's view
+    uint8_t *alias;          // optional second view of the same memory (writable)
+    const uint8_t *gpu;      // where the GPU wrote
+    size_t size, npages;
+    int lazy_ok;             // allowlisted for lazy mode
+    uint8_t *armed;          // log: watching; lazy: copy owed
+    uint32_t *page_reads, *page_writes;
+    LONG faulted;            // pages faulted this cycle
+    LONG eager_left;         // adaptive backoff
+    LONG64 cycles, reads, writes, first_read_frame;
+    RipSlot rips[RIP_SLOTS];
+    SRWLOCK lock;
+} Buf;
+
+static Buf g_bufs[MAX_BUFS];
+static int g_n;
+static Mode g_mode = M_EAGER;
+static volatile LONG64 g_frame;
+static char g_log_path[MAX_PATH] = "copyback_log.csv";
+static volatile LONG g_run = 1;
+
+void lcb_frame(void) { InterlockedIncrement64(&g_frame); }
+
+/* ---- allowlist ---------------------------------------------------------- */
+static char *g_allow; static int g_allow_set;
+static void load_allow(void) {
+    const char *path = getenv("LCB_ALLOW");
+    if (!path) return;
+    FILE *f = fopen(path, "rb"); if (!f) return;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    g_allow = calloc(n + 2, 1); fread(g_allow, 1, n, f); fclose(f);
+    g_allow_set = 1;
+}
+static int allowed(const char *name) {
+    if (!g_allow_set) return 1;                       // no file: all buffers allowed
+    char line[64]; const char *p = g_allow;
+    while (*p) {
+        size_t k = strcspn(p, "\r\n");
+        if (k && k < sizeof line) { memcpy(line, p, k); line[k] = 0; if (!strcmp(line, name)) return 1; }
+        p += k; while (*p == '\r' || *p == '\n') p++;
+    }
+    return 0;
+}
+
+/* ---- registration ------------------------------------------------------- */
+int lcb_register(const char *name, void *cpu, void *alias, const void *gpu, size_t size) {
+    Buf *b = &g_bufs[g_n];
+    strncpy(b->name, name, sizeof b->name - 1);
+    b->cpu = cpu; b->alias = alias; b->gpu = gpu;
+    b->size = size; b->npages = size / PAGE; b->first_read_frame = -1;
+    b->lazy_ok = allowed(b->name);
+    b->armed = calloc(b->npages, 1);
+    b->page_reads = calloc(b->npages, 4);
+    b->page_writes = calloc(b->npages, 4);
+    InitializeSRWLock(&b->lock);
+    return g_n++;
+}
+
+/* ---- helpers (lock held) ------------------------------------------------ */
+static void copy_page(Buf *b, size_t p) {
+    uint8_t *dst = (b->alias ? b->alias : b->cpu) + p*PAGE;
+    memcpy(dst, b->gpu + p*PAGE, PAGE);
+}
+static void unprotect_all(Buf *b) { DWORD o; VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &o); memset(b->armed, 0, b->npages); }
+static void arm_all(Buf *b)       { DWORD o; VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &o); memset(b->armed, 1, b->npages); }
+static void copy_all(Buf *b) {
+    memcpy((b->alias ? b->alias : b->cpu), b->gpu, b->size);
+}
+
+/* ---- the single hook ---------------------------------------------------- */
+void lcb_on_gpu_write(int id) {       // call when GPU work for this buffer is COMPLETE
+    Buf *b = &g_bufs[id];
+    AcquireSRWLockExclusive(&b->lock);
+    b->cycles++;
+
+    if (g_mode == M_EAGER || (g_mode == M_LAZY && !b->lazy_ok)) {
+        if (g_mode != M_EAGER) unprotect_all(b);   // pages may be partly armed from earlier cycles
+        copy_all(b);
+    } else if (g_mode == M_LOG) {
+        unprotect_all(b);
+        copy_all(b);                  // correct data first...
+        arm_all(b);                   // ...then watch for reads
+    } else { /* M_LAZY */
+        if (b->faulted * HOT_DEN >= (LONG)b->npages * HOT_NUM && b->eager_left == 0)
+            b->eager_left = BACKOFF_CYCLES;               // too hot: copy eagerly a while
+        b->faulted = 0;
+        if (b->eager_left > 0) { b->eager_left--; unprotect_all(b); copy_all(b); }
+        else arm_all(b);                                  // nothing copied; owed on touch
+    }
+    ReleaseSRWLockExclusive(&b->lock);
+}
+
+/* Log mode only, for runtimes whose copy-back isn't a plain memcpy. */
+void lcb_before_copyback(int id) { Buf *b = &g_bufs[id]; AcquireSRWLockExclusive(&b->lock); unprotect_all(b); ReleaseSRWLockExclusive(&b->lock); }
+void lcb_after_copyback(int id)  { Buf *b = &g_bufs[id]; AcquireSRWLockExclusive(&b->lock); b->cycles++; if (g_mode != M_EAGER) arm_all(b); ReleaseSRWLockExclusive(&b->lock); }
+
+/* Call before kernel/driver code reads [p, p+len) on the game's behalf. */
+void lcb_flush_range(int id, const void *p, size_t len) {
+    Buf *b = &g_bufs[id]; DWORD o;
+    size_t first = ((const uint8_t *)p - b->cpu) / PAGE;
+    size_t last  = (((const uint8_t *)p - b->cpu) + len - 1) / PAGE;
+    AcquireSRWLockExclusive(&b->lock);
+    for (size_t pg = first; pg <= last && pg < b->npages; pg++)
+        if (b->armed[pg]) {
+            if (g_mode == M_LAZY && b->lazy_ok) copy_page(b, pg);   // via alias if present
+            VirtualProtect(b->cpu + pg*PAGE, PAGE, PAGE_READWRITE, &o);
+            b->armed[pg] = 0; b->faulted++;
+        }
+    ReleaseSRWLockExclusive(&b->lock);
+}
+
+/* ---- fault handler ------------------------------------------------------ */
+static void note_rip(Buf *b, uint64_t rip) {
+    int empty = -1, mn = 0;
+    for (int i = 0; i < RIP_SLOTS; i++) {
+        if (b->rips[i].rip == rip) { b->rips[i].hits++; return; }
+        if (!b->rips[i].rip && empty < 0) empty = i;
+        if (b->rips[i].hits < b->rips[mn].hits) mn = i;
+    }
+    int s = empty >= 0 ? empty : mn; b->rips[s].rip = rip; b->rips[s].hits = 1;
+}
+
+static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    uint8_t *a = (uint8_t *)er->ExceptionInformation[1];
+    for (int i = 0; i < g_n; i++) {
+        Buf *b = &g_bufs[i];
+        if (a < b->cpu || a >= b->cpu + b->size) continue;
+        size_t p = (size_t)(a - b->cpu) / PAGE; DWORD o;
+
+        AcquireSRWLockExclusive(&b->lock);
+        if (b->armed[p]) {
+            if (g_mode == M_LAZY && b->lazy_ok) copy_page(b, p);    // owed copy, page-granular
+            VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &o);
+            b->armed[p] = 0; b->faulted++;
+            if (er->ExceptionInformation[0] == 0) {                 // read
+                b->page_reads[p]++; b->reads++;
+                if (b->first_read_frame < 0) b->first_read_frame = g_frame;
+                note_rip(b, (uint64_t)ep->ContextRecord->Rip);
+            } else { b->page_writes[p]++; b->writes++; }
+            ReleaseSRWLockExclusive(&b->lock);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Not armed: either another thread already handled this page (access is now
+        // allowed -> just retry) or it's a genuine fault (let others handle it).
+        MEMORY_BASIC_INFORMATION mbi; int ok = VirtualQuery(a, &mbi, sizeof mbi) &&
+            (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE));
+        ReleaseSRWLockExclusive(&b->lock);
+        return ok ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* ---- reporting ---------------------------------------------------------- */
+void lcb_dump(const char *path) {
+    char tmp[MAX_PATH + 8]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w"); if (!f) return;
+    static const char *mn[] = { "eager", "log", "lazy" };
+    fprintf(f, "# mode=%s frame=%lld\n", mn[g_mode], (long long)g_frame);
+    fprintf(f, "name,size,cycles,reads,writes,first_read_frame,pages_read,pages_written,verdict\n");
+    for (int i = 0; i < g_n; i++) {
+        Buf *b = &g_bufs[i]; size_t pr = 0, pw = 0;
+        for (size_t p = 0; p < b->npages; p++) { pr += b->page_reads[p] != 0; pw += b->page_writes[p] != 0; }
+        const char *v = g_mode != M_LOG ? "-" : b->reads == 0 ? "never_read(candidate)" :
+                        b->reads > b->cycles / 2 ? "hot(keep_eager)" : "sparse(lazy_ok)";
+        fprintf(f, "%s,%zu,%lld,%lld,%lld,%lld,%zu,%zu,%s\n", b->name, b->size, b->cycles,
+                b->reads, b->writes, b->first_read_frame, pr, pw, v);
+    }
+    fprintf(f, "# reader_rips: name,rip,hits (Ghidra address = image base + RVA)\n");
+    for (int i = 0; i < g_n; i++)
+        for (int s = 0; s < RIP_SLOTS; s++)
+            if (g_bufs[i].rips[s].rip)
+                fprintf(f, "%s,0x%llx,%llu\n", g_bufs[i].name, g_bufs[i].rips[s].rip, g_bufs[i].rips[s].hits);
+    fclose(f);
+    MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);   // atomic-ish: never a torn CSV
+}
+
+static DWORD WINAPI dumper(LPVOID x) { (void)x; while (g_run) { Sleep(DUMP_INTERVAL_MS); lcb_dump(g_log_path); } return 0; }
+static void at_exit(void) { g_run = 0; lcb_dump(g_log_path); }
+
+void lcb_init(void) {
+    const char *m = getenv("LCB_MODE");
+    if (m && !_stricmp(m, "log"))  g_mode = M_LOG;
+    if (m && !_stricmp(m, "lazy")) g_mode = M_LAZY;
+    const char *l = getenv("LCB_LOG"); if (l) strncpy(g_log_path, l, MAX_PATH - 1);
+    load_allow();
+    if (g_mode != M_EAGER) {
+        AddVectoredExceptionHandler(1, handler);
+        CreateThread(NULL, 0, dumper, NULL, 0, NULL);
+        atexit(at_exit);
+    }
+}
+
+/* Suggested rollout:
+ *   1. LCB_MODE=log   across varied play (menus, loading, every area). Read the CSV:
+ *        never_read      -> candidates;  sparse -> lazy_ok;  hot -> leave eager.
+ *      Open each reader RIP in Ghidra to confirm what the game is doing with it.
+ *   2. Put candidate + sparse names in an allow file.
+ *   3. LCB_MODE=lazy LCB_ALLOW=allow.txt; compare frame time and look for visual bugs,
+ *      I/O errors, and crashes. Any new fault in the log under lazy = a read you missed.
+ *   4. Anything that misbehaves: remove its name from the allow file. No rebuild.
+ */
