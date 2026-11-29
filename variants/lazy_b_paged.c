@@ -44,8 +44,15 @@ int lcb_register(void *cpu, const void *gpu, size_t size) {
 // Replaces the eager memcpy. Cheap: just flips page protection.
 void lcb_gpu_wrote(int id) {
     Buf *b = &g_bufs[id];
-    if (b->eager) { memcpy(b->cpu, b->gpu, b->size); return; }
     DWORD old;
+    if (b->eager) {
+        // Pages may still be armed from an earlier lazy cycle: unprotect first so the
+        // memcpy doesn't fault into our own handler.
+        VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+        memset(b->armed, 0, b->size / PAGE);
+        memcpy(b->cpu, b->gpu, b->size);
+        return;
+    }
     VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old);
     memset(b->armed, 1, b->size / PAGE);
 }

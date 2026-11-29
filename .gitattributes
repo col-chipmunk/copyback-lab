@@ -1,0 +1,6 @@
+# Normalize line endings: LF in the repo and in working copies.
+* text=auto
+*.c  text eol=lf
+*.h  text eol=lf
+*.md text eol=lf
+LICENSE text eol=lf

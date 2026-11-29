@@ -54,7 +54,7 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 - The fallback is one-way. A buffer that was hot during one scene stays eager even if later scenes never read it.
 - It uses one global lock (`g_lock`) in the fault path, so unrelated buffers serialize.
 - It reads buffer state without distinguishing GPU-completion from submission (see C).
-- Known wart: when a buffer is flagged `eager`, `lcb_gpu_wrote` copies without first unprotecting pages that may still be armed. The `memcpy` then faults into the handler once, which copies and continues, so the result is correct but wasteful for that one cycle. `copyback_engine.c` unprotects first.
+- When a buffer is flagged `eager`, `lcb_gpu_wrote` unprotects it and clears the armed pages before copying, so the switch to eager does not fault into the handler.
 
 **Use when.** You want the best cost/complexity trade for large buffers and a quick experiment.
 
