@@ -46,15 +46,14 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 
 **Mechanism.** Same arming, but with a per-page `armed` array. A fault unprotects and copies only the 4 KB page that was touched; the rest stay armed. Cost scales with what the game actually reads.
 
-**Adaptive fallback.** A per-buffer fault counter increments on every fault. Past `EAGER_AFTER_FAULTS` (64), the buffer is flagged `eager` and switches to plain eager copying from then on.
+**Adaptive fallback.** Each cycle it counts how many pages the CPU faulted in. If at least a quarter of the pages were touched (`HOT_NUM/HOT_DEN`), the buffer is treated as hot and copied eagerly for `BACKOFF_CYCLES` (128) cycles, then it tries lazy again. This is a per-cycle rate, not a lifetime total. (An earlier version counted total faults and flipped any buffer read once per cycle to permanent eager after 64 cycles; the synthetic tests caught that.) On the eager path it unprotects and clears the armed pages only if any are still armed, so the switch does not fault into the handler and steady-state eager cycles do not pay for `VirtualProtect`.
 
 **Strengths.** Large, sparsely read buffers (the common case for big GPU outputs) cost almost nothing. The fault path also gives you a natural place to log buffer, page and instruction address.
 
 **Weaknesses.**
-- The fallback is one-way. A buffer that was hot during one scene stays eager even if later scenes never read it.
 - It uses one global lock (`g_lock`) in the fault path, so unrelated buffers serialize.
-- It reads buffer state without distinguishing GPU-completion from submission (see C).
-- When a buffer is flagged `eager`, `lcb_gpu_wrote` unprotects it and clears the armed pages before copying, so the switch to eager does not fault into the handler.
+- It does not distinguish GPU-completion from submission (see C).
+- Torn reads without an alias view (see the limitations below).
 
 **Use when.** You want the best cost/complexity trade for large buffers and a quick experiment.
 
@@ -80,7 +79,7 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 | Copy per fault | whole buffer | 1 page | 1 page |
 | Bookkeeping | 1 flag | per-page array | per-page array + counters |
 | Locking | per buffer | one global lock | per buffer |
-| Hot-buffer handling | none | one-way eager after 64 faults | eager for 128 cycles, then re-probe |
+| Hot-buffer handling | none | eager for 128 cycles when 1/4 of pages fault, then re-probe | same rule as B |
 | Waits for GPU completion | no | no | yes (fence hook) |
 | Kernel-read flush | whole buffer | none (add one) | range flush |
 | Best for | small, all-or-nothing | large, sparse | long sessions, varied scenes |
@@ -118,20 +117,21 @@ Results from one run (Windows 11, `us` = microseconds per cycle; plain eager mem
 
 | Variant | T1 wrong | Armed after 1 touch | T3a sparse | T3b never read | T4 hot | T5 wrong reads |
 |---|---|---|---|---|---|---|
-| lazy_a (whole) | 0 | 0 / 64 | 73 us | 1.9 us | 75 us | 264 |
-| lazy_b (paged) | 0 | 63 / 64 | 54 us, **went eager** | 1.6 us | 53 us | 1 |
-| lazy_c (adaptive) | 0 | 63 / 64 | 5.5 us, stayed lazy | 1.5 us | 54 us | 101 |
-| engine, lazy, no alias | 0 | 63 / 64 | 6.2 us | 1.5 us | 55 us | 99 |
-| engine, lazy, alias view | 0 | 63 / 64 | 4.9 us | 1.2 us | 9.8 us | **0** |
-| engine, log mode | 0 | 63 / 64 | 75 us | 71 us | 272 us | 0 |
+| lazy_a (whole) | 0 | 0 / 64 | 72 us | 1.5 us | 72 us | 213 |
+| lazy_b (paged) | 0 | 63 / 64 | 5.4 us, stayed lazy | 1.5 us | 6.9 us | 113 |
+| lazy_c (adaptive) | 0 | 63 / 64 | 5.9 us, stayed lazy | 1.5 us | 6.8 us | 108 |
+| engine, lazy, no alias | 0 | 63 / 64 | 6.1 us | 1.5 us | 7.3 us | 149 |
+| engine, lazy, alias view | 0 | 63 / 64 | 5.0 us | 1.3 us | 6.5 us | **0** |
+| engine, log mode | 0 | 63 / 64 | 73 us | 73 us | 257 us | 0 |
+
+Log mode is slow by design: it copies eagerly and also re-arms every cycle and traps every read, so it is for measuring, not for shipping.
 
 What the tests showed:
 
 - **Correctness holds**, including a late read after 20000 unread cycles (no stale data).
-- **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in 1 to 264 of 20000 cycles, depending on the variant. With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
+- **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in roughly 100 to 250 of 20000 cycles in this run (counts vary from run to run; one earlier run of `lazy_b` saw 1). With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
 - **A fault is expensive, about 50 us here**, which is ten times a 256 KB memcpy. Lazy wins when a buffer is rarely read or very large, and loses when it is read every cycle. Never-read buffers cost about 1.5 us per cycle, so the saving on those is real.
-- **`lazy_b`'s fallback is a bug in practice.** It counts total faults, not a rate, so a buffer read once per cycle goes permanently eager after 64 cycles. `lazy_c`'s hot-fraction rule with a timed backoff does not have this problem.
-- **The eager path in `lazy_b`/`lazy_c` costs about 50 us per cycle** (versus about 5 us for a plain copy), which I suspect is the `VirtualProtect` call made every cycle even when nothing is armed. I haven't isolated it. Tracking an "anything armed" flag would likely fix it.
+- **Two perf bugs were found and fixed.** `lazy_b` counted total faults, so a buffer read once per cycle went permanently eager after 64 cycles (T3a: 54 us instead of 5 us). And the eager path in `lazy_b`, `lazy_c` and the engine called `VirtualProtect` every cycle even when nothing was armed, costing about 50 us instead of 5 us on hot buffers (T4 dropped from about 54 us to about 7 us after skipping it when nothing is armed). Both fixes are measured in the table above.
 - **`logger_b` was exact**: 500 reads and 50 writes on the watched buffer, 1 page read, 1 page written, the same reader address 500 times, and zero for the untouched buffer. `logger_a` also got the reads right but showed 0 writes, because the first read disarms the whole buffer, so use `logger_b` when writes matter.
 - **`logger_c` is a coarse cross-check**: it found the one touched page and nothing in the untouched buffer, but it also reports an upper bound only, with no read/write split or instruction address.
 

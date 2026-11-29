@@ -53,6 +53,7 @@ typedef struct {
     uint32_t *page_reads, *page_writes;
     LONG faulted;            // pages faulted this cycle
     LONG eager_left;         // adaptive backoff
+    int any_armed;           // any page currently PAGE_NOACCESS (lock held when touched)
     LONG64 cycles, reads, writes, first_read_frame;
     RipSlot rips[RIP_SLOTS];
     SRWLOCK lock;
@@ -111,8 +112,15 @@ static void copy_page(Buf *b, size_t p) {
     uint8_t *dst = (b->alias ? b->alias : b->cpu) + p*PAGE;
     memcpy(dst, b->gpu + p*PAGE, PAGE);
 }
-static void unprotect_all(Buf *b) { DWORD o; VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &o); memset(b->armed, 0, b->npages); }
-static void arm_all(Buf *b)       { DWORD o; VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &o); memset(b->armed, 1, b->npages); }
+static void unprotect_all(Buf *b) {
+    if (!b->any_armed) return;             // nothing armed: VirtualProtect would be pure overhead
+    DWORD o; VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &o);
+    memset(b->armed, 0, b->npages); b->any_armed = 0;
+}
+static void arm_all(Buf *b) {
+    DWORD o; VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &o);
+    memset(b->armed, 1, b->npages); b->any_armed = 1;
+}
 static void copy_all(Buf *b) {
     memcpy((b->alias ? b->alias : b->cpu), b->gpu, b->size);
 }

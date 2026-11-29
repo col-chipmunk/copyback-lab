@@ -24,6 +24,7 @@ typedef struct {
     uint8_t *pending;                 // 1 = page armed, copy owed
     volatile LONG faulted;            // pages faulted this cycle
     LONG eager_left;                  // >0: copy eagerly this many more cycles
+    int any_armed;                    // skip VirtualProtect on the eager path when nothing is armed
     SRWLOCK lock;
 } Buf;
 
@@ -51,14 +52,18 @@ void lcb_gpu_wrote_fenced(int id) {
 
     if (b->eager_left > 0) {
         b->eager_left--;
-        VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+        if (b->any_armed) {
+            VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+            memset(b->pending, 0, b->npages);
+            b->any_armed = 0;
+        }
         memcpy(b->cpu, b->gpu, b->size);
-        memset(b->pending, 0, b->npages);
         // Note: while eager we can't observe faults, so "hot" is decided purely by the
         // backoff timer; the first lazy cycle after it re-measures.
     } else {
         VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old);
         memset(b->pending, 1, b->npages);
+        b->any_armed = 1;
     }
     ReleaseSRWLockExclusive(&b->lock);
 }
