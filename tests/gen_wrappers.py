@@ -5,25 +5,25 @@ LAZY_REG = '#define REG(n,c,a,g,s) lcb_register(c,g,s)'
 ENG_REG = '#define REG(n,c,a,g,s) lcb_register(n,c,a,g,s)'
 
 
-def lazy(name, inc, gpu_wrote):
+def lazy(name, inc, gpu_wrote, h="harness_lazy.c"):
     return f'''#include "{inc}"
 #define V_NAME "{name}"
 {LAZY_REG}
 #define GPU_WROTE(id) {gpu_wrote}
 #define USE_ALIAS 0
 #define INIT() lcb_init()
-#include "harness_lazy.c"
+#include "{h}"
 '''
 
 
-def engine(name, mode, alias):
+def engine(name, mode, alias, h="harness_lazy.c"):
     return f'''#include "../copyback_engine.c"
 #define V_NAME "{name}"
 {ENG_REG}
 #define GPU_WROTE(id) lcb_on_gpu_write(id)
 #define USE_ALIAS {1 if alias else 0}
 #define INIT() (_putenv("LCB_MODE={mode}"), _putenv("LCB_LOG=log_{name}.csv"), lcb_init())
-#include "harness_lazy.c"
+#include "{h}"
 '''
 
 
@@ -47,6 +47,13 @@ files = {
     "t_logger_a.c": logger("logger_a_whole", "../variants/logger_a_whole.c", True, "out_logger_a.csv"),
     "t_logger_b.c": logger("logger_b_paged", "../variants/logger_b_paged.c", True, "out_logger_b.csv"),
     "t_logger_c.c": logger("logger_c_workingset", "../variants/logger_c_workingset.c", False, "workingset_log.csv"),
+    # heavier workload (harness_stress.c)
+    "t_stress_lazy_a.c": lazy("lazy_a_whole", "../variants/lazy_a_whole.c", "lcb_gpu_wrote(id)", "harness_stress.c"),
+    "t_stress_lazy_b.c": lazy("lazy_b_paged", "../variants/lazy_b_paged.c", "lcb_gpu_wrote(id)", "harness_stress.c"),
+    "t_stress_lazy_c.c": lazy("lazy_c_adaptive", "../variants/lazy_c_adaptive.c", "lcb_gpu_wrote_fenced(id)", "harness_stress.c"),
+    "t_stress_engine_eager.c": engine("engine_eager", "eager", False, "harness_stress.c"),
+    "t_stress_engine_lazy.c": engine("engine_lazy", "lazy", False, "harness_stress.c"),
+    "t_stress_engine_lazy_alias.c": engine("engine_lazy_alias", "lazy", True, "harness_stress.c"),
 }
 for fn, body in files.items():
     with open(fn, "w", newline="\n") as f:

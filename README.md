@@ -103,7 +103,7 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 
 ## Synthetic tests
 
-`tests/` has a harness that plays both sides: a fake GPU writes known byte patterns into a "GPU" buffer, the runtime hook is called, and "game" threads read the CPU-visible buffer. Build with `tests\build.bat` (MSVC x64; `python tests/gen_wrappers.py` regenerates the thin `t_*.c` wrappers). It uses a 256 KB buffer (64 pages), so absolute numbers say little about a real game's multi-megabyte buffers. They show relative behavior only.
+`tests/` has two harnesses, a small per-behavior one and a heavier stress one (below). The small one plays both sides: a fake GPU writes known byte patterns into a "GPU" buffer, the runtime hook is called, and "game" threads read the CPU-visible buffer. Build with `tests\build.bat` (MSVC x64; `python tests/gen_wrappers.py` regenerates the thin `t_*.c` wrappers). It uses a 256 KB buffer (64 pages), so absolute numbers say little about a real game's multi-megabyte buffers. They show relative behavior only.
 
 | Test | What it checks |
 |---|---|
@@ -136,6 +136,29 @@ What the tests showed:
 - **`logger_c` is a coarse cross-check**: it found the one touched page and nothing in the untouched buffer, but it also reports an upper bound only, with no read/write split or instruction address.
 
 Bugs these tests caught and that are now fixed: the engine's no-alias lazy path deadlocked (it copied into a page that was still `PAGE_NOACCESS`, faulting inside its own handler), and `logger_c` marked every page as touched at start because it checked residency before trimming.
+
+### Stress test
+
+`tests/harness_stress.c` is a heavier workload: 22 buffers (133 MB total: 6 never-read 16 MB, 8 sparse 4 MB, 4 medium 1 MB, 4 hot 256 KB), four game threads verifying a stamp at both ends of every page they read, and 400 frames. At frame 201 a scene change flips the access pattern: the hot buffers go idle and the sparse buffers become fully read, which exercises the adaptive logic. The fake GPU stamps every page each frame (untimed); the table times the hook, and "frame total" is hook plus the game threads reading (16-core machine, 6.9 million verified page reads per run).
+
+| Variant | Wrong reads (of 6.9 M) | Frame total, phase 1 | Frame total, phase 2 | p99 / max frame |
+|---|---|---|---|---|
+| engine, eager (baseline) | 0 | 7.71 ms | 8.12 ms | 11.2 / 13.9 ms |
+| lazy_a (whole) | 2,696,906 (39%) | 10.31 ms | 13.25 ms | 15.9 / 16.5 ms |
+| lazy_b (paged) | 5,148 | 2.35 ms | 4.25 ms | 11.5 / 50.2 ms |
+| lazy_c (adaptive) | 3,803 | 2.11 ms | 3.78 ms | 11.2 / 39.3 ms |
+| engine, lazy, no alias | 1,118 | 1.70 ms | 4.41 ms | 10.6 / 68.9 ms |
+| engine, lazy, alias view | **0** | **0.91 ms** | **3.06 ms** | **3.8** / 43.2 ms |
+
+Phase 1 is the steady state with mostly idle buffers; phase 2 is after the scene change. Late reads of never-read buffers were correct in every variant.
+
+What it showed:
+
+- **The alias view is the only variant that is both fast and correct under load.** It was about 8.5 times faster than eager in phase 1 (0.91 vs 7.71 ms per frame) and 2.7 times faster in phase 2, with zero wrong reads in 6.9 million.
+- **Without it, lazy mode is not safe with several reader threads.** The page-granular variants returned wrong data on about 0.02 to 0.08% of reads. These are real torn or stale reads, not a harness artifact, because the eager baseline and the alias variant both read zero.
+- **`lazy_a` is unusable here.** Its handler unprotects the whole buffer and then copies up to 16 MB, so other threads read stale data for the whole copy (39% of reads were wrong), and it was slower than eager.
+- **The adaptive logic recovered from the scene change.** After frame 201 the formerly sparse buffers went eager within a cycle or two, so phase 2 stayed well below the cost of faulting every page lazily. The tail frames (max 39 to 69 ms) are probably the scene-change frame itself, which I have not confirmed.
+- **The caveats matter.** Eager copying is fast on this machine (133 MB in about 7.7 ms), and the fake GPU never overlaps the copy. A real game's gain depends on how much of its copy-back volume is never read, which is what the logger finds out first.
 
 ## License
 
