@@ -11,10 +11,17 @@
 #include <string.h>
 
 #define NW 4
+#ifndef RACE_FREE
+#define RACE_FREE 0         // wrapper sets 1 for eager, alias-view lazy, toggle and chaos builds
+#endif
+#if defined(FUZZ)
+#define FRAMES 2000         // chaos build: a thread flips modes every 1-3 ms while the access pattern keeps moving
+#define PHASE2 1000000
+#elif defined(TOGGLE)
 #define FRAMES 400
-#ifdef TOGGLE
 #define PHASE2 1000000      // no scene change: the toggle build compares modes on one steady workload
 #else
+#define FRAMES 400
 #define PHASE2 200
 #endif
 #define PG 4096
@@ -59,7 +66,7 @@ static int bad_page(SB *b, size_t p, uint32_t f) {
 }
 static uint32_t xr(uint32_t *s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
 
-static volatile LONG g_f, g_done, g_stop;
+static volatile LONG g_f, g_done, g_stop, g_phase, g_chaos_stop;
 static LONG64 g_wrong[NW], g_reads[NW];
 
 static DWORD WINAPI worker(LPVOID a) {
@@ -68,7 +75,12 @@ static DWORD WINAPI worker(LPVOID a) {
         int spins = 0;
         while (g_f == last && !g_stop) { if (++spins > 4000) { SwitchToThread(); spins = 0; } else YieldProcessor(); }
         if (g_stop) break;
-        last = g_f; uint32_t f = (uint32_t)last; int p2 = f > PHASE2;
+        last = g_f; uint32_t f = (uint32_t)last;
+#ifdef FUZZ
+        int p2 = g_phase;
+#else
+        int p2 = f > PHASE2;
+#endif
         for (int i = 0; i < g_nb; i++) {
             SB *b = &g_b[i]; Kind k = b->kind;
             if (p2) { if (k == K_HOT) k = K_NEVER; else if (k == K_SPARSE) k = K_HOT; }
@@ -89,6 +101,14 @@ static DWORD WINAPI worker(LPVOID a) {
     return 0;
 }
 
+#ifdef FUZZ
+static DWORD WINAPI chaos(LPVOID a) {            // flips the engine mode at random, 1-3 ms apart, for the whole run
+    (void)a; uint32_t s = 2463534242u; int flips = 0;
+    while (!g_chaos_stop) { lcb_set_mode((Mode)(xr(&s) % 3)); flips++; Sleep(1 + xr(&s) % 3); }
+    return (DWORD)flips;
+}
+#endif
+
 static int cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static double mean(const double *v, int a, int b) { double s = 0; for (int i = a; i < b; i++) s += v[i]; return s / (b - a); }
 
@@ -103,7 +123,13 @@ int main(void) {
 
     HANDLE th[NW]; for (int i = 0; i < NW; i++) th[i] = CreateThread(NULL, 0, worker, (LPVOID)(INT_PTR)i, 0, NULL);
     static double hook[FRAMES], tot[FRAMES];
+#ifdef FUZZ
+    HANDLE chaos_th = CreateThread(NULL, 0, chaos, NULL, 0, NULL); uint32_t rs = 88172645u;
+#endif
     for (int f = 1; f <= FRAMES; f++) {
+#ifdef FUZZ
+        if (xr(&rs) % 150 == 0) InterlockedXor(&g_phase, 1);          // scene change at random
+#endif
 #ifdef TOGGLE
         { static const Mode sched[5] = { M_LAZY, M_EAGER, M_LOG, M_LAZY, M_EAGER };   // 80 frames each
           if ((f - 1) % 80 == 0) lcb_set_mode(sched[(f - 1) / 80]); }
@@ -116,10 +142,14 @@ int main(void) {
         while (g_done < NW) YieldProcessor();
         double t2 = now_ms();
         hook[f - 1] = t1 - t0; tot[f - 1] = t2 - t0;
-#ifdef TOGGLE
+#if defined(TOGGLE) || defined(FUZZ)
         lcb_frame();
 #endif
     }
+#ifdef FUZZ
+    g_chaos_stop = 1; WaitForSingleObject(chaos_th, 5000); DWORD flips = 0; GetExitCodeThread(chaos_th, &flips);
+    lcb_set_mode(M_EAGER);
+#endif
     // staleness: never-read buffers must still be correct on a late read
     int stale = 0;
     for (int i = 0; i < g_nb; i++) if (g_b[i].kind == K_NEVER)
@@ -129,7 +159,10 @@ int main(void) {
     LONG64 wrong = 0, reads = 0; for (int i = 0; i < NW; i++) { wrong += g_wrong[i]; reads += g_reads[i]; }
     static double sorted[FRAMES]; memcpy(sorted, tot, sizeof tot); qsort(sorted, FRAMES, sizeof(double), cmp);
     printf("worker reads=%lld  WRONG=%lld  late-read stale on never-read buffers=%d\n", reads, wrong, stale);
-#ifdef TOGGLE
+#if defined(FUZZ)
+    printf("chaos: %lu mode flips during %d frames; frame total mean %.2f ms, p99 %.2f ms, max %.2f ms\n", flips, FRAMES,
+           mean(tot, 0, FRAMES), sorted[(int)(FRAMES * 0.99)], sorted[FRAMES - 1]);
+#elif defined(TOGGLE)
     { static const char *sn[5] = { "lazy", "eager", "log", "lazy", "eager" };
       for (int s = 0; s < 5; s++)
           printf("segment %d (%-5s, frames %3d-%3d): hook %6.2f ms, frame total %6.2f ms\n", s + 1, sn[s], s * 80 + 11, s * 80 + 80,
@@ -143,5 +176,9 @@ int main(void) {
     printf("phase 2 (frames 250-400, hot=idle, sparse=read all): hook %.2f ms, frame total %.2f ms\n", mean(hook, PHASE2 + 49, FRAMES), mean(tot, PHASE2 + 49, FRAMES));
 #endif
     printf("frame total over all %d frames: mean %.2f ms, p99 %.2f ms, max %.2f ms\n", FRAMES, mean(tot, 0, FRAMES), sorted[(int)(FRAMES * 0.99)], sorted[FRAMES - 1]);
-    return 0;
+    // Pass/fail: stale data on never-read buffers is always a failure; wrong reads fail only for variants that claim to be race-free.
+    { int fail = (stale != 0) || (RACE_FREE && wrong != 0);
+      if (!RACE_FREE && wrong) printf("(known-racy variant: %lld wrong reads reported, not asserted)\n", wrong);
+      printf("RESULT: %s\n", fail ? "FAIL" : "PASS");
+      return fail ? 1 : 0; }
 }

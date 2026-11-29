@@ -38,7 +38,10 @@ static int g_n;
 static volatile LONG g_run = 1;
 static DWORD64 g_t0;
 
+// Returns -1 if rejected (MAX_BUFS, or smaller than a page: nothing whole to observe).
 int lcb_register(void *cpu, size_t size) {
+    if (g_n >= MAX_BUFS) { fprintf(stderr, "logger_c: MAX_BUFS reached, buffer not logged\n"); return -1; }
+    if (((uintptr_t)cpu | size) & (PAGE - 1) || !size) { fprintf(stderr, "logger_c: needs page-aligned cpu and size multiple of 4096\n"); return -1; }
     Buf *b = &g_bufs[g_n];
     b->cpu = cpu; b->size = size; b->npages = size / PAGE; b->first_touch_ms = -1;
     b->seen = calloc(b->npages, 1);
@@ -81,6 +84,7 @@ static DWORD WINAPI poller(LPVOID arg) {
 
 void lcb_dump(const char *path) {
     FILE *f = fopen(path, "w");
+    if (!f) { fprintf(stderr, "logger_c: cannot write %s\n", path); return; }
     fprintf(f, "id,size,pages,pages_touched,first_touch_ms\n");
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i]; size_t t = 0;

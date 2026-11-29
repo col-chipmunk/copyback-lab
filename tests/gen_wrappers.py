@@ -6,8 +6,11 @@ ENG_REG = '#define REG(n,c,a,g,s) lcb_register(n,c,a,g,s)'
 
 
 def lazy(name, inc, gpu_wrote, h="harness_lazy.c"):
+    # sketches: known-racy without an alias view (reported, not asserted); must reject odd sizes
     return f'''#include "{inc}"
 #define V_NAME "{name}"
+#define RACE_FREE 0
+#define ODD_OK 0
 {LAZY_REG}
 #define GPU_WROTE(id) {gpu_wrote}
 #define USE_ALIAS 0
@@ -16,12 +19,17 @@ def lazy(name, inc, gpu_wrote, h="harness_lazy.c"):
 '''
 
 
-def engine(name, mode, alias, h="harness_lazy.c", unsafe=False, toggle=False):
+def engine(name, mode, alias, h="harness_lazy.c", unsafe=False, toggle=False, fuzz=False):
     # USE_ALIAS 2 = the harness calls the engine's lcb_alloc_aliased() helper
     unsafe_env = '_putenv("LCB_ALLOW_UNSAFE_LAZY=1"), ' if unsafe else ''
-    toggle_def = '#define TOGGLE 1\n' if toggle else ''
+    if fuzz:
+        unsafe_env += '_putenv("LCB_QUIET=1"), '
+    toggle_def = ('#define TOGGLE 1\n' if toggle else '') + ('#define FUZZ 1\n' if fuzz else '')
+    race_free = 0 if unsafe else 1      # everything except the explicit unsafe override must be race-free
     return f'''#include "../copyback_engine.c"
-{toggle_def}#define V_NAME "{name}"
+{toggle_def}#define RACE_FREE {race_free}
+#define ODD_OK 1
+#define V_NAME "{name}"
 {ENG_REG}
 #define GPU_WROTE(id) lcb_on_gpu_write(id)
 #define USE_ALIAS {2 if alias else 0}
@@ -60,6 +68,11 @@ files = {
     "t_stress_engine_lazy_unsafe.c": engine("engine_lazy_unsafe", "lazy", False, "harness_stress.c", unsafe=True),
     # live toggle: one run switches lazy -> eager -> log -> lazy -> eager under load, 80 frames each
     "t_toggle_engine.c": engine("engine_toggle", "eager", True, "harness_stress.c", toggle=True),
+    # chaos: random mode flips every 1-3 ms + random scene changes, 2000 frames, 4 readers
+    "t_fuzz_engine.c": engine("engine_fuzz", "lazy", True, "harness_stress.c", fuzz=True),
+    # edge cases (engine only)
+    "t_edge.c": '#include "../copyback_engine.c"\n#define HAVE_UNREGISTER 1\n#include "harness_edge.c"\n',
+    "t_edge_overflow.c": '#include "../copyback_engine.c"\n#include "harness_overflow.c"\n',
     # LCB_CONTROL file switching
     "t_control.c": '#include "../copyback_engine.c"\n#include "harness_control.c"\n',
     "t_stress_engine_lazy_alias.c": engine("engine_lazy_alias", "lazy", True, "harness_stress.c"),

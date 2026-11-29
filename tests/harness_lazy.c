@@ -9,29 +9,51 @@
 #define SZ ((size_t)NP * 4096)
 #define RACE_N 20000
 
+// Wrapper-supplied expectations (default: the strictest-possible-no, i.e. racy sketch):
+//   RACE_FREE 1  -> T5 must see zero wrong reads (eager, alias-view lazy, log mode).
+//   ODD_OK    1  -> registering a non-page-multiple size must succeed and stay correct (engine);
+//                   0 -> the sketch must reject it loudly (return < 0) rather than go out of bounds.
+#ifndef RACE_FREE
+#define RACE_FREE 0
+#endif
+#ifndef ODD_OK
+#define ODD_OK 0
+#endif
+static int g_fail;
+static void expect(const char *what, int ok) { if (!ok) { printf("  [FAIL] %s\n", what); g_fail++; } }
+
 static double g_freq;
 static double now_us(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * 1e6 / g_freq; }
 static uint8_t expv(int gen, int p) { return (uint8_t)(1 + (gen * 31 + p * 3) % 200); }  // 1..200, never 0xEE
 
 typedef struct { uint8_t *cpu, *alias, *gpu; int id; } TB;
 
-static uint8_t *alloc_priv(void) { return VirtualAlloc(NULL, SZ, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
+static uint8_t *alloc_sz(size_t n) { return VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
+static uint8_t *alloc_priv(void) { return alloc_sz(SZ); }
 
-static TB make_buf(const char *name) {
+static TB make_buf_sz(const char *name, size_t size) {
     TB t; memset(&t, 0, sizeof t);
-    t.gpu = alloc_priv();
+    t.gpu = alloc_sz(size);
 #if USE_ALIAS == 2
-    lcb_alloc_aliased(SZ, (void **)&t.cpu, (void **)&t.alias);   // engine's own helper
+    lcb_alloc_aliased(size, (void **)&t.cpu, (void **)&t.alias);   // engine's own helper
 #elif USE_ALIAS
-    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)SZ, NULL);
-    t.cpu   = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
-    t.alias = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
+    t.cpu   = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    t.alias = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
 #else
-    t.cpu = alloc_priv();
+    t.cpu = alloc_sz(size);
 #endif
-    memset(t.cpu, 0xEE, SZ);                    // stale marker
-    t.id = REG(name, t.cpu, t.alias, t.gpu, SZ);
+    memset(t.cpu, 0xEE, size);                  // stale marker
+    t.id = REG(name, t.cpu, t.alias, t.gpu, size);
     return t;
+}
+static TB make_buf(const char *name) { return make_buf_sz(name, SZ); }
+
+static volatile LONG g_t6_done;
+static DWORD WINAPI watchdog(LPVOID a) {        // an unconditional-retry handler loops forever on a foreign fault
+    (void)a; Sleep(5000);
+    if (!g_t6_done) { printf("  [FAIL] T6 hung: handler retried a fault it did not own (infinite fault loop)\n"); fflush(stdout); ExitProcess(2); }
+    return 0;
 }
 static void gpu_fill(TB *t, int gen) { for (int p = 0; p < NP; p++) memset(t->gpu + (size_t)p * 4096, expv(gen, p), 4096); }
 static int count_noaccess(TB *t) {
@@ -65,12 +87,35 @@ int main(void) {
       double t0 = now_us(); for (int i = 0; i < 2000; i++) memcpy(a, b, SZ); double t1 = now_us();
       printf("baseline eager memcpy (%zu KB): %.2f us/cycle\n", SZ / 1024, (t1 - t0) / 2000); }
 
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    // T0: odd (non-page-multiple) size. Engine: must work. Sketches: must reject, not run out of bounds.
+    { TB t = make_buf_sz("odd", 4097);
+      if (t.id < 0) {
+          printf("T0 odd size 4097: rejected (id=%d) %s\n", t.id, ODD_OK ? "-- UNEXPECTED for the engine" : "-- sketch rejects it loudly, as designed");
+          expect("T0 engine must accept odd sizes", !ODD_OK);
+      } else {
+          memset(t.gpu, 0x21, 4097); GPU_WROTE(t.id);
+          uint8_t a = *(volatile uint8_t *)t.cpu, z = *(volatile uint8_t *)(t.cpu + 4096);
+          printf("T0 odd size 4097: accepted; first=0x%02x last=0x%02x (want 0x21)\n", a, z);
+          expect("T0 odd-size buffer contents correct", a == 0x21 && z == 0x21);
+          expect("T0 sketches must reject odd sizes", ODD_OK);
+      } }
+
+    // T6: a fault inside a registered range that the engine does NOT own must reach the game
+    { TB t = make_buf("t6"); DWORD o; HANDLE wd = CreateThread(NULL, 0, watchdog, NULL, 0, NULL); (void)wd;
+      VirtualProtect(t.cpu + 3 * 4096, 4096, PAGE_NOACCESS, &o);   // the game changes protection itself; nothing is armed
+      int caught = 0; __try { (void)rd(&t, 3, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { caught = 1; }
+      g_t6_done = 1;
+      printf("T6 foreign fault inside a registered range: %s\n", caught ? "reached the game's handler" : "SWALLOWED by the copy-back handler");
+      expect("T6 foreign fault must not be swallowed", caught); }
+
     // T1 correctness, random reads
     { TB t = make_buf("t1"); unsigned s = 12345; int bad = 0;
       for (int gen = 1; gen <= 2000; gen++) { gpu_fill(&t, gen); GPU_WROTE(t.id);
         for (int k = 0; k < 3; k++) { s = s * 1103515245u + 12345u; int p = (s >> 8) % NP;
           if (rd(&t, p, 0) != expv(gen, p) || rd(&t, p, 4095) != expv(gen, p)) bad++; } }
-      printf("T1 correctness (2000 cycles, 6000 reads): wrong=%d\n", bad); }
+      printf("T1 correctness (2000 cycles, 6000 reads): wrong=%d\n", bad); expect("T1 wrong reads", bad == 0); }
 
     // T2 granularity: how much stays armed after one touch
     { TB t = make_buf("t2"); gpu_fill(&t, 1); GPU_WROTE(t.id);
@@ -85,13 +130,14 @@ int main(void) {
       gpu_fill(&t, 20001); GPU_WROTE(t.id);
       int armed = count_noaccess(&t);
       printf("T3a sparse (1 page/cycle, 20000 cycles): %.2f us/cycle, wrong=%d, still lazy at end=%s (armed=%d)\n",
-             tt / 20000, bad, armed ? "yes" : "NO (went eager)", armed); }
+             tt / 20000, bad, armed ? "yes" : "NO (went eager)", armed); expect("T3a wrong reads", bad == 0); }
 
     // T3b never read, then read: staleness check
     { TB t = make_buf("t3b"); double tt = 0;
       for (int gen = 1; gen <= 20000; gen++) { gpu_fill(&t, gen); double a = now_us(); GPU_WROTE(t.id); tt += now_us() - a; }
       uint8_t v = rd(&t, 10, 0);
-      printf("T3b never read (20000 cycles): %.2f us/cycle, late read %s\n", tt / 20000, v == expv(20000, 10) ? "correct" : "STALE/WRONG"); }
+      printf("T3b never read (20000 cycles): %.2f us/cycle, late read %s\n", tt / 20000, v == expv(20000, 10) ? "correct" : "STALE/WRONG");
+      expect("T3b late read must be fresh", v == expv(20000, 10)); }
 
     // T4 hot: every page every cycle
     { TB t = make_buf("t4"); double tt = 0; int bad = 0;
@@ -100,7 +146,8 @@ int main(void) {
         for (int p = 0; p < NP; p++) if (rd(&t, p, 0) != expv(gen, p)) bad++;
         tt += now_us() - a; }
       gpu_fill(&t, 3001); GPU_WROTE(t.id);
-      printf("T4 hot (all pages/cycle, 3000 cycles): %.2f us/cycle, wrong=%d, armed at end=%d\n", tt / 3000, bad, count_noaccess(&t)); }
+      printf("T4 hot (all pages/cycle, 3000 cycles): %.2f us/cycle, wrong=%d, armed at end=%d\n", tt / 3000, bad, count_noaccess(&t));
+      expect("T4 wrong reads", bad == 0); }
 
     // T5 race: two readers hit the same page the moment it is published
     { TB t = make_buf("t5"); g_tb = &t;
@@ -108,6 +155,9 @@ int main(void) {
       for (int gen = 1; gen <= RACE_N; gen++) { gpu_fill(&t, gen); GPU_WROTE(t.id); InterlockedExchange(&g_gen, gen);
         while (g_rdone[0] != gen || g_rdone[1] != gen) YieldProcessor(); }
       WaitForSingleObject(h0, 5000); WaitForSingleObject(h1, 5000);
-      printf("T5 two-thread race (%d gens): wrong reads reader0=%ld reader1=%ld\n", RACE_N, g_bad[0], g_bad[1]); }
-    return 0;
+      printf("T5 two-thread race (%d gens): wrong reads reader0=%ld reader1=%ld%s\n", RACE_N, g_bad[0], g_bad[1],
+             RACE_FREE ? "" : "  (known-racy variant: reported, not asserted)");
+      if (RACE_FREE) expect("T5 race-free variant must read zero wrong", g_bad[0] == 0 && g_bad[1] == 0); }
+    printf("RESULT: %s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
+    return g_fail ? 1 : 0;
 }

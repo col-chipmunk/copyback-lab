@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define PAGE 4096
 #define MAX_BUFS 256
@@ -37,23 +38,38 @@ static volatile LONG64 g_frame;
 
 void lcb_frame(void) { InterlockedIncrement64(&g_frame); }
 
+// Sketch limit: cpu page-aligned and size a multiple of 4096 (the engine handles any size). Returns -1 if rejected.
 int lcb_register(void *cpu, size_t size) {
+    if (g_n >= MAX_BUFS) { fprintf(stderr, "logger_a: MAX_BUFS reached, buffer not logged\n"); return -1; }
+    if (((uintptr_t)cpu | size) & (PAGE - 1) || !size) { fprintf(stderr, "logger_a: needs page-aligned cpu and size multiple of 4096\n"); return -1; }
     Buf *b = &g_bufs[g_n];
     b->cpu = cpu; b->size = size; b->first_read_frame = -1;
     return g_n++;
 }
 
 void lcb_before_copyback(int id) {
+    if (id < 0 || id >= g_n) return;
     Buf *b = &g_bufs[id]; DWORD old;
     if (InterlockedExchange(&b->armed, 0))
-        VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+        if (!VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old))
+            fprintf(stderr, "logger_a: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
 }
 
 void lcb_after_copyback(int id) {
+    if (id < 0 || id >= g_n) return;
     Buf *b = &g_bufs[id]; DWORD old;
     InterlockedIncrement64(&b->copybacks);
-    VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old);
-    InterlockedExchange(&b->armed, 1);
+    if (VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old)) InterlockedExchange(&b->armed, 1);
+    else fprintf(stderr, "logger_a: VirtualProtect(NOACCESS) failed (%lu); buffer %d is NOT being observed\n", GetLastError(), id);
+}
+
+// A fault we did not cause: retry only if the page is accessible now (another thread already disarmed
+// the buffer); otherwise it is the game's own fault. (Returning SEARCH for the losing thread of a race
+// crashes the game; returning CONTINUE unconditionally can loop forever.)
+static LONG retry_if_accessible(uint8_t *a) {
+    MEMORY_BASIC_INFORMATION m;
+    return (VirtualQuery(a, &m, sizeof m) && (m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+           ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
 static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
@@ -62,13 +78,16 @@ static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
     uint8_t *addr = (uint8_t *)er->ExceptionInformation[1];
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];
-        if (addr < b->cpu || addr >= b->cpu + b->size || !b->armed) continue;
+        if (addr < b->cpu || addr >= b->cpu + b->size) continue;
+        if (!b->armed) return retry_if_accessible(addr);
 
         DWORD old;
         // Unprotect the whole buffer: we only need "was it touched", not per-page detail.
         // (Per-page granularity: unprotect just this page and keep the rest armed.)
-        if (InterlockedExchange(&b->armed, 0))
-            VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+        if (InterlockedExchange(&b->armed, 0)) {
+            if (!VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old))
+                fprintf(stderr, "logger_a: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
+        } else return retry_if_accessible(addr);          // lost the race to another thread
 
         if (er->ExceptionInformation[0] == 0) {          // 0 = read, 1 = write
             InterlockedIncrement64(&b->reads);
@@ -85,7 +104,10 @@ static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
 
 void lcb_dump(const char *path) {
     FILE *f = fopen(path, "w");
-    fprintf(f, "id,size,copybacks,cpu_reads,cpu_writes,first_read_frame,last_rip\n");
+    if (!f) { fprintf(stderr, "logger_a: cannot write %s\n", path); return; }
+    // read_faults / write_faults count copy-back cycles in which the buffer was touched (first touch disarms
+    // the whole buffer), NOT instruction counts. Writes after the first touch in a cycle are not seen.
+    fprintf(f, "id,size,copybacks,read_faults,write_faults,first_read_frame,last_rip\n");
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];
         fprintf(f, "%d,%zu,%lld,%lld,%lld,%lld,0x%llx\n", i, b->size,

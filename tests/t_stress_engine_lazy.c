@@ -1,4 +1,6 @@
 #include "../copyback_engine.c"
+#define RACE_FREE 1
+#define ODD_OK 1
 #define V_NAME "engine_lazy"
 #define REG(n,c,a,g,s) lcb_register(n,c,a,g,s)
 #define GPU_WROTE(id) lcb_on_gpu_write(id)

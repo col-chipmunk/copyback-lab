@@ -33,8 +33,23 @@ int main(void) {
     printf("ran ~1.5 s; expected: buf0 exactly 1 page touched, buf1 0 (upper bound only)\n");
 #endif
     lcb_dump(LOG_FILE);
-    FILE *f = fopen(LOG_FILE, "r"); char line[256];
-    while (f && fgets(line, sizeof line, f)) fputs(line, stdout);
+    FILE *f = fopen(LOG_FILE, "r"); char line[256]; long long v0 = -1, v1 = -1;
+    while (f && fgets(line, sizeof line, f)) {
+        fputs(line, stdout);
+        // buffer rows come first: "<id>,size,<col2>,<col3>,..." ; column 3 = reads (hook loggers) or pages_touched (working-set logger)
+        if ((line[0] == '0' || line[0] == '1') && line[1] == ',') {
+            long long *dst = line[0] == '0' ? &v0 : &v1;
+            if (*dst < 0) { char *t = line; for (int c = 0; c < 3 && t; c++) { t = strchr(t, ','); if (t) t++; } if (t) *dst = atoll(t); }
+        }
+    }
     if (f) fclose(f);
-    return 0;
+#ifdef LOGGER_HOOKS
+    int ok = v0 == 500 && v1 == 0;
+    printf("CHECK: buffer0 reads=%lld (want 500), buffer1 reads=%lld (want 0)\n", v0, v1);
+#else
+    int ok = v0 == 1 && v1 == 0;
+    printf("CHECK: buffer0 pages touched=%lld (want 1), buffer1=%lld (want 0)\n", v0, v1);
+#endif
+    printf("RESULT: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }

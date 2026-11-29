@@ -2,7 +2,7 @@
 
 Sketches for finding and removing unnecessary GPU-to-CPU copy-back in a translation layer on unified memory.
 
-**Status: design sketches (C, Windows). They compile with MSVC and pass the synthetic tests in `tests/`, but have never run against a real game.** Treat them as a starting point, not a drop-in.
+**Status: design sketches (C, Windows, x64). They compile with MSVC and pass the 23 synthetic tests in `tests/`, but have never run against a real game.** Treat them as a starting point, not a drop-in. See "Synthetic versus real testing" below for what that does and does not prove.
 
 ## Background
 
@@ -17,14 +17,16 @@ The repo has two kinds of code:
 
 | File | What it is |
 |---|---|
-| `copyback_engine.c` | Combined engine: `eager` / `log` / `lazy` modes, per-buffer allowlist, page-granular tracking, periodic CSV report |
+| `copyback_engine.c`, `copyback_engine.h` | Combined engine: `eager` / `log` / `lazy` modes, per-buffer allowlist, page-granular tracking, periodic CSV report, any buffer size and alignment, register/unregister with slot reuse. The header is the public API |
 | `variants/lazy_a_whole.c` | Lazy copy-back, whole-buffer granularity |
 | `variants/lazy_b_paged.c` | Lazy copy-back, page granularity |
 | `variants/lazy_c_adaptive.c` | Lazy copy-back, page granularity, per-buffer locks, fence hook, adaptive backoff |
 | `variants/logger_a_whole.c` | Logger, whole-buffer |
 | `variants/logger_b_paged.c` | Logger, per-page, with reader-instruction histogram |
 | `variants/logger_c_workingset.c` | Logger using working-set trimming (no protection changes) |
-| `lazy_copyback.c`, `copyback_logger.c` | The first sketches (same designs as `lazy_b_paged.c` and `logger_a_whole.c`) |
+
+The `variants/` files are teaching sketches: they require a page-aligned buffer whose size is a multiple of 4096 (`lcb_register` returns -1 and says so otherwise), reject registration past 256 buffers, have no unregister, and exist to show one idea each. Only the engine handles arbitrary sizes and alignment, unregistering, and slot reuse.
+(The two earliest root-level sketches were exact duplicates of `variants/lazy_b_paged.c` and `variants/logger_a_whole.c` and were removed so they could not drift apart; they are in the git history.)
 
 ## The three lazy copy-back variants in depth
 
@@ -89,8 +91,10 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 - **Torn reads.** The handler unprotects a page and then copies into it, so a second thread can read a half-copied page in that window. The fix is to copy through a second mapped view of the same memory while the game's view is still `PAGE_NOACCESS`, then unprotect. `copyback_engine.c` supports this via its `alias` argument, but it requires the game's buffers to be backed by a section (`CreateFileMapping`). Plain `VirtualAlloc` memory cannot be aliased this way.
 - **Kernel-side reads fail instead of faulting.** Use the flush hooks at API boundaries, as above.
 - **Interference.** Games and anti-cheat sometimes install their own vectored handlers or watch page protections. Priority 1 puts this handler first, but it can still conflict. Do not use it where anti-cheat is active.
-- **Large pages** cannot be protected at 4 KB granularity.
-- **Fault cost.** Each fault costs a few microseconds. That is fine for rare reads and a regression for buffers read every frame.
+- **Large pages** cannot be protected at 4 KB granularity. If `VirtualProtect` fails for any reason (large pages, an image-backed mapping), the code reports it on stderr and copies eagerly for that buffer instead of pretending pages are armed (a log-mode CSV marks such a buffer `unobservable(VirtualProtect_failed)`). This failure path has **no test**: I could not make `VirtualProtect(NOACCESS)` fail on demand, so it is reviewed, not exercised.
+- **Faults the engine does not own.** A fault inside a registered range that is not an armed page (the game changed protection itself, a DEP fault) is passed on to the game's own handler. The earlier sketches retried it unconditionally, which loops forever; the tests now guard that (`T6`).
+- **CSV counts.** `read_faults` / `write_faults` are pages that faulted at least once per copy-back cycle, not instruction counts: a page read 500 times in one cycle counts once. The `never_read` / `sparse` / `hot` verdicts compare `read_faults` to cycles, so treat them as a screening heuristic and confirm interesting buffers in Ghidra.
+- **Fault cost.** Each fault cost about 50 microseconds in these tests. That is fine for rare reads and a regression for buffers read every frame.
 - **Coverage.** A buffer unread in one test run may be read in a menu, a save, or a rare scene. Run a logger across varied play before enabling any lazy mode.
 
 ## Alias view: the default for lazy mode
@@ -168,7 +172,7 @@ What the tests showed:
 - **The torn-read race is real.** Without an alias view, readers got wrong data (stale `0xEE` bytes) in roughly 100 to 250 of 20000 cycles in this run (counts vary from run to run; one earlier run of `lazy_b` saw 1). With the alias view, 0. This is the strongest argument for the alias view when the game's buffers can be section-backed.
 - **A fault is expensive, about 50 us here**, which is ten times a 256 KB memcpy. Lazy wins when a buffer is rarely read or very large, and loses when it is read every cycle. Never-read buffers cost about 1.5 us per cycle, so the saving on those is real.
 - **Two perf bugs were found and fixed.** `lazy_b` counted total faults, so a buffer read once per cycle went permanently eager after 64 cycles (T3a: 54 us instead of 5 us). And the eager path in `lazy_b`, `lazy_c` and the engine called `VirtualProtect` every cycle even when nothing was armed, costing about 50 us instead of 5 us on hot buffers (T4 dropped from about 54 us to about 7 us after skipping it when nothing is armed). Both fixes are measured in the table above.
-- **`logger_b` was exact**: 500 reads and 50 writes on the watched buffer, 1 page read, 1 page written, the same reader address 500 times, and zero for the untouched buffer. `logger_a` also got the reads right but showed 0 writes, because the first read disarms the whole buffer, so use `logger_b` when writes matter.
+- **`logger_b` was exact**: 500 read faults and 50 write faults on the watched buffer (one per cycle, since the CSV counts faulted pages per cycle), 1 page read, 1 page written, the same reader address 500 times, and zero for the untouched buffer. `logger_a` also got the reads right but showed 0 writes, because the first read disarms the whole buffer, so use `logger_b` when writes matter.
 - **`logger_c` is a coarse cross-check**: it found the one touched page and nothing in the untouched buffer, but it also reports an upper bound only, with no read/write split or instruction address.
 
 Bugs these tests caught and that are now fixed: the engine's no-alias lazy path deadlocked (it copied into a page that was still `PAGE_NOACCESS`, faulting inside its own handler), and `logger_c` marked every page as touched at start because it checked residency before trimming.
@@ -198,6 +202,34 @@ What it showed:
 - **`lazy_a` is unusable here.** Its handler unprotects the whole buffer and then copies up to 16 MB, so other threads read stale data for the whole copy (39% of reads were wrong), and it was slower than eager.
 - **The adaptive logic recovered from the scene change.** After frame 201 the formerly sparse buffers went eager within a cycle or two, so phase 2 stayed well below the cost of faulting every page lazily. The tail frames (max 39 to 69 ms) are probably the scene-change frame itself, which I have not confirmed.
 - **The caveats matter.** Eager copying is fast on this machine (133 MB in about 7.7 ms), and the fake GPU never overlaps the copy. A real game's gain depends on how much of its copy-back volume is never read, which is what the logger finds out first.
+
+## Running the whole suite
+
+```powershell
+python tests/gen_wrappers.py          # regenerate the thin t_*.c wrappers (only needed after editing the generator)
+powershell -File tests/run_all.ps1    # builds with MSVC, runs every test with a timeout, writes tests/out/report.txt
+```
+
+`run_all.ps1` exits non-zero if a build fails (old executables are deleted first, so a failed build can never run stale code), a test fails, or a test times out. A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the same thing on `windows-latest`.
+
+How the pass/fail rules work: every harness returns a failing exit code on a wrong answer. Correctness (T1/T3/T4, stale data on never-read buffers, odd sizes, foreign faults) is asserted for everything. Variants that claim to be race-free (eager, alias-view lazy, log mode, the toggle and chaos builds) must also read **zero** wrong pages under concurrency. The deliberately racy sketches (`lazy_a/b/c`, and the engine with `LCB_ALLOW_UNSAFE_LAZY=1`) report their wrong-read counts but are not asserted on them, because the race is the documented reason not to use them.
+
+What the 23 tests cover: per-variant correctness, granularity, cost and a two-thread race (`t_lazy_*`, `t_engine_*`); the 133 MB four-thread stress run (`t_stress_*`); live toggling under load (`t_toggle_engine`); a chaos run with random mode flips every 1 to 3 ms plus random scene changes over 23 million verified reads (`t_fuzz_engine`); control-file switching including near-miss words (`t_control`); loggers with known workloads (`t_logger_*`); and the edge cases in `t_edge` (kernel-side `ReadFile`/`WriteFile`, game writes, odd sizes, unaligned buffers, foreign exceptions, page-straddling reads, allowlist, CSV verdicts, log-mode hooks, unregister, slot reuse, concurrent dumps with a reader checking the CSV is never torn, a 128 MB buffer) and `t_edge_overflow` (registering past `MAX_BUFS`).
+
+**Not covered by any test:** the hotkeys, the `VirtualProtect` failure fallback, 32-bit builds, more than one process, anti-cheat, real GPU/driver behavior, and any real game. See the next section for why that last gap matters most.
+
+## Synthetic versus real testing
+
+The synthetic suite is good at one thing: proving the **mechanism** is sound. It caught a crash on odd buffer sizes, a deadlock in the no-alias path, a logger that marked every page touched at startup, handlers that retry foreign faults forever, torn reads (and that the alias view removes them), and that the build script had been silently failing. It is a safety net for refactoring, and it gives relative costs: a fault costs about 50 us here, arming 128 MB costs about what copying it does (once), and a re-arm of an untouched buffer is nearly free.
+
+It cannot answer the question the project exists for: **does the real game read the copied-back data, how often, and from where?** Every speedup in this README (the "8.5x") comes from an access mix I invented: 6 buffers never read, 8 sparse, 4 medium, 4 hot. If a real game reads most of its copy-back volume, the gain is near zero or negative, and no synthetic test can tell you that. Other things a synthetic harness bakes in, and a real layer will not:
+
+- **The copy may not be a plain memcpy.** If the runtime converts or detiles when copying back, a page-granular lazy copy is impossible; you would copy the whole resource on first touch (that is `lazy_a`'s model, which did badly under concurrency here).
+- **The fake GPU finishes instantly.** Real GPU work is still in flight when you want to arm; the fence hook matters far more in a real layer.
+- **There may be a better hook than page faults.** If the game reads results through API calls (`Map`/`Unmap`, queries), the right moment to copy back is that API call: no protection tricks, no torn reads. Faults only earn their complexity for memory the game reads without telling the API.
+- **Hardware and software context.** These numbers are one 16-core desktop with fast memcpy. A unified-memory SoC shares bandwidth between CPU and GPU, so the copy may cost more there, or less. Games also bring 32-bit builds (this code is x64 only), their own exception handlers, anti-cheat, and large pages.
+
+The practical order of work: run the engine in **log mode** on the real game first (it never changes behavior), look at which buffers are never read and which instructions read the rest, confirm the interesting ones in Ghidra, and only then try lazy mode on an allowlist, using the live toggle to compare real frame times in one session. Treat the synthetic suite as the regression harness for that work, not as evidence that it will pay off.
 
 ## License
 

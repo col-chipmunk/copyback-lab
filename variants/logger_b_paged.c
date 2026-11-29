@@ -36,7 +36,10 @@ static volatile LONG64 g_frame;
 
 void lcb_frame(void) { InterlockedIncrement64(&g_frame); }
 
+// Sketch limit: cpu page-aligned and size a multiple of 4096 (the engine handles any size). Returns -1 if rejected.
 int lcb_register(void *cpu, size_t size) {
+    if (g_n >= MAX_BUFS) { fprintf(stderr, "logger_b: MAX_BUFS reached, buffer not logged\n"); return -1; }
+    if (((uintptr_t)cpu | size) & (PAGE - 1) || !size) { fprintf(stderr, "logger_b: needs page-aligned cpu and size multiple of 4096\n"); return -1; }
     Buf *b = &g_bufs[g_n];
     b->cpu = cpu; b->size = size; b->npages = size / PAGE; b->first_read_frame = -1;
     b->armed = calloc(b->npages, 1);
@@ -47,20 +50,33 @@ int lcb_register(void *cpu, size_t size) {
 }
 
 void lcb_before_copyback(int id) {
+    if (id < 0 || id >= g_n) return;
     Buf *b = &g_bufs[id]; DWORD old;
     AcquireSRWLockExclusive(&b->lock);
-    VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old);
+    if (!VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &old))
+        fprintf(stderr, "logger_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
     for (size_t p = 0; p < b->npages; p++) b->armed[p] = 0;
     ReleaseSRWLockExclusive(&b->lock);
 }
 
 void lcb_after_copyback(int id) {
+    if (id < 0 || id >= g_n) return;
     Buf *b = &g_bufs[id]; DWORD old;
     AcquireSRWLockExclusive(&b->lock);
     InterlockedIncrement64(&b->copybacks);
-    VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old);
-    for (size_t p = 0; p < b->npages; p++) b->armed[p] = 1;
+    if (VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &old))
+        for (size_t p = 0; p < b->npages; p++) b->armed[p] = 1;
+    else    // can't observe this buffer: say so instead of logging "never read" for something we could not watch
+        fprintf(stderr, "logger_b: VirtualProtect(NOACCESS) failed (%lu); buffer %d is NOT being observed\n", GetLastError(), id);
     ReleaseSRWLockExclusive(&b->lock);
+}
+
+// A fault we did not cause: retry only if the page is accessible now (another thread handled it);
+// otherwise it is the game's own fault. An unconditional retry loops forever.
+static LONG retry_if_accessible(uint8_t *a) {
+    MEMORY_BASIC_INFORMATION m;
+    return (VirtualQuery(a, &m, sizeof m) && (m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+           ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
 static void note_rip(Buf *b, uint64_t rip) {          // tiny top-N counter, lock held
@@ -81,10 +97,12 @@ static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];
         if (a < b->cpu || a >= b->cpu + b->size) continue;
-        size_t p = (size_t)(a - b->cpu) / PAGE; DWORD old;
+        size_t p = (size_t)(a - b->cpu) / PAGE; DWORD old; int handled = 0;
         AcquireSRWLockExclusive(&b->lock);
         if (b->armed[p]) {
-            VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &old);
+            handled = 1;
+            if (!VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &old))
+                fprintf(stderr, "logger_b: VirtualProtect(READWRITE) failed (%lu)\n", GetLastError());
             b->armed[p] = 0;
             if (er->ExceptionInformation[0] == 0) {
                 b->page_reads[p]++; InterlockedIncrement64(&b->reads);
@@ -95,14 +113,17 @@ static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
             }
         }
         ReleaseSRWLockExclusive(&b->lock);
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return handled ? EXCEPTION_CONTINUE_EXECUTION : retry_if_accessible(a);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void lcb_dump(const char *path) {
     FILE *f = fopen(path, "w");
-    fprintf(f, "# buffers\nid,size,copybacks,reads,writes,first_read_frame,pages_read,pages_written\n");
+    if (!f) { fprintf(stderr, "logger_b: cannot write %s\n", path); return; }
+    // read_faults / write_faults = pages that faulted at least once per copy-back cycle, NOT instruction counts:
+    // a page read 500 times in one cycle counts once.
+    fprintf(f, "# buffers\nid,size,copybacks,read_faults,write_faults,first_read_frame,pages_read,pages_written\n");
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i]; size_t pr = 0, pw = 0;
         for (size_t p = 0; p < b->npages; p++) { pr += b->page_reads[p] != 0; pw += b->page_writes[p] != 0; }

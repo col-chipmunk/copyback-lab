@@ -27,6 +27,17 @@ int main(void) {
     put("garbage"); Sleep(450);
     printf("garbage command -> mode=%d (want unchanged 2) %s\n", (int)lcb_get_mode(), lcb_get_mode() == M_LAZY ? "ok" : "FAIL");
     if (lcb_get_mode() != M_LAZY) ok = 0;
+    // whole-word matching: a word that merely STARTS with a mode name must not switch modes
+    const char *near_miss[] = { "eagerly", "logging", "lazyboy", "log2" };
+    for (int i = 0; i < 4; i++) {
+        put(near_miss[i]); Sleep(450);
+        int same = lcb_get_mode() == M_LAZY;
+        printf("near-miss '%s' -> mode=%d (want unchanged 2) %s\n", near_miss[i], (int)lcb_get_mode(), same ? "ok" : "FAIL");
+        if (!same) ok = 0;
+    }
+    put("  Eager \r\n"); Sleep(450);                       // surrounding whitespace and case are fine
+    printf("'  Eager \\r\\n' -> mode=%d (want 0) %s\n", (int)lcb_get_mode(), lcb_get_mode() == M_EAGER ? "ok" : "FAIL");
+    if (lcb_get_mode() != M_EAGER) ok = 0;
     printf("RESULT: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
