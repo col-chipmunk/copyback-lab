@@ -102,6 +102,32 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 - `LCB_ALLOW_UNSAFE_LAZY=1` overrides this and runs lazy on un-aliased buffers anyway. It is racy with several reader threads; use it only for measurements or single-threaded readers.
 - If the runtime cannot allocate the game's buffers as sections (for example, memory handed out by the game itself with `VirtualAlloc`), lazy mode will not apply to them, and the logger is still useful for finding what to do with them.
 
+## Live toggle
+
+The engine's mode can be switched while the game is running, so you can A/B frame times in one session without restarting. Three ways to trigger it:
+
+| Method | How |
+|---|---|
+| Code | `lcb_set_mode(M_EAGER)`, `M_LOG` or `M_LAZY`; `lcb_get_mode()` reads it back |
+| Hotkeys | set `LCB_HOTKEYS=1`, then **Ctrl+Shift+F9** eager, **F10** log, **F11** lazy, **F12** write the CSV now |
+| Control file | set `LCB_CONTROL=<path>`, then write `eager`, `log`, `lazy` or `dump` into that file (it is applied when the file's modified time changes, and once at startup if the file already exists) |
+
+Each change is announced on stderr. Call `lcb_frame()` once per presented frame (from one thread): the CSV header then reports the mean and max frame time **per mode**, and a frame that spans a switch is discarded, so the toggle gives you its own comparison.
+
+Why switching is safe at any moment: each buffer remembers whether its current arming owes a copy (`armed_lazy`), decided when it was armed rather than from the current mode. A buffer keeps serving reads correctly under the old rules until its next cycle. That cycle then runs `lcb_on_gpu_write` under the new mode, and anything a lazy cycle still owed is repaid by a full copy before the new mode applies. The vectored exception handler is now always installed, which costs nothing while no page is armed.
+
+Tested: `t_toggle_engine` runs lazy, eager, log, lazy, eager for 80 frames each on the 133 MB stress workload with four reader threads, and read **0 wrong pages** across every switch (steady-state frame totals below). `t_control` checks the control-file path, including `dump` and ignoring garbage. The **hotkeys are untested**: they use `GetAsyncKeyState`, which can't be driven headlessly.
+
+| Segment (80 frames each, first 10 skipped) | Hook | Frame total |
+|---|---|---|
+| lazy | 0.66 ms | 0.84 ms |
+| eager | 7.56 ms | 7.60 ms |
+| log | 8.45 ms | 9.71 ms |
+| lazy again | 2.12 ms | 2.18 ms |
+| eager again | 7.41 ms | 7.43 ms |
+
+The second lazy segment is slower than the first because the adaptive logic is still re-probing hot buffers after the mode change. Log mode costs more than eager by design, because it re-arms and traps every cycle.
+
 ## Recommended workflow
 
 1. Run `copyback_engine.c` with `LCB_MODE=log` over varied play. Read the CSV. Each buffer gets a verdict: `never_read`, `sparse` or `hot`.

@@ -14,6 +14,9 @@
 //                      are lazy; the rest stay eager. Build this from a log run.
 //   LCB_LOG=<path>     CSV output (default copyback_log.csv), rewritten every 30 s
 //   LCB_ALLOW_UNSAFE_LAZY=1   allow lazy on buffers with no alias view (racy; see below)
+//   LCB_HOTKEYS=1      live mode switching: Ctrl+Shift+F9 eager / F10 log / F11 lazy / F12 dump CSV
+//   LCB_CONTROL=<file> live mode switching by writing eager|log|lazy|dump into this file
+// The mode can also be changed from code at any time with lcb_set_mode() (see "live control").
 //
 // SINGLE HOOK: replace the runtime's copy-back with lcb_on_gpu_write(id). It performs
 // the copy itself according to the mode. (If the runtime's copy is more than a plain
@@ -30,6 +33,9 @@
 // single-threaded readers or measurements. Call lcb_init() BEFORE lcb_register().
 
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "user32.lib")   // GetAsyncKeyState (hotkeys); with MinGW add -luser32
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -59,6 +65,8 @@ typedef struct {
     LONG faulted;            // pages faulted this cycle
     LONG eager_left;         // adaptive backoff
     int any_armed;           // any page currently PAGE_NOACCESS (lock held when touched)
+    int armed_lazy;          // current arming owes a copy (lazy) vs. only observes (log). Decided when
+                             // armed, NOT from g_mode, so a live mode switch can't strand stale pages.
     LONG64 cycles, reads, writes, first_read_frame;
     RipSlot rips[RIP_SLOTS];
     SRWLOCK lock;
@@ -66,13 +74,29 @@ typedef struct {
 
 static Buf g_bufs[MAX_BUFS];
 static int g_n;
-static Mode g_mode = M_EAGER;
+static volatile Mode g_mode = M_EAGER;   // changeable live: see lcb_set_mode()
+static int g_ever_active;                // mode has been log/lazy at some point (gates CSV output)
 static volatile LONG64 g_frame;
 static int g_unsafe;                 // LCB_ALLOW_UNSAFE_LAZY=1: allow lazy without an alias view (racy)
 static char g_log_path[MAX_PATH] = "copyback_log.csv";
 static volatile LONG g_run = 1;
 
-void lcb_frame(void) { InterlockedIncrement64(&g_frame); }
+/* Call once per presented frame, from one thread. Besides numbering frames it records frame
+ * time per mode, so a live A/B (toggle modes while playing) comes with its own numbers. A frame
+ * that spans a mode switch is discarded. Results appear in the CSV header. */
+static double g_ft_sum[3], g_ft_max[3]; static LONG64 g_ft_n[3];
+void lcb_frame(void) {
+    static LARGE_INTEGER last, freq; static int last_mode = -1;
+    InterlockedIncrement64(&g_frame);
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    int m = (int)g_mode;
+    if (last.QuadPart && last_mode == m) {
+        double dt = (double)(t.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        g_ft_sum[m] += dt; g_ft_n[m]++; if (dt > g_ft_max[m]) g_ft_max[m] = dt;
+    }
+    last = t; last_mode = m;
+}
 
 /* ---- allowlist ---------------------------------------------------------- */
 static char *g_allow; static int g_allow_set;
@@ -140,11 +164,11 @@ static void copy_page(Buf *b, size_t p) {
 static void unprotect_all(Buf *b) {
     if (!b->any_armed) return;             // nothing armed: VirtualProtect would be pure overhead
     DWORD o; VirtualProtect(b->cpu, b->size, PAGE_READWRITE, &o);
-    memset(b->armed, 0, b->npages); b->any_armed = 0;
+    memset(b->armed, 0, b->npages); b->any_armed = 0; b->armed_lazy = 0;
 }
-static void arm_all(Buf *b) {
+static void arm_all(Buf *b, int lazy) {
     DWORD o; VirtualProtect(b->cpu, b->size, PAGE_NOACCESS, &o);
-    memset(b->armed, 1, b->npages); b->any_armed = 1;
+    memset(b->armed, 1, b->npages); b->any_armed = 1; b->armed_lazy = lazy;
 }
 static void copy_all(Buf *b) {
     memcpy((b->alias ? b->alias : b->cpu), b->gpu, b->size);
@@ -153,29 +177,30 @@ static void copy_all(Buf *b) {
 /* ---- the single hook ---------------------------------------------------- */
 void lcb_on_gpu_write(int id) {       // call when GPU work for this buffer is COMPLETE
     Buf *b = &g_bufs[id];
+    Mode mode = g_mode;               // read once: a live switch takes effect from the next cycle
     AcquireSRWLockExclusive(&b->lock);
     b->cycles++;
 
-    if (g_mode == M_EAGER || (g_mode == M_LAZY && !b->lazy_ok)) {
-        if (g_mode != M_EAGER) unprotect_all(b);   // pages may be partly armed from earlier cycles
-        copy_all(b);
-    } else if (g_mode == M_LOG) {
+    if (mode == M_EAGER || (mode == M_LAZY && !b->lazy_ok)) {
+        unprotect_all(b);             // no-op unless pages are still armed (e.g. just switched away)
+        copy_all(b);                  // full copy also repays anything a lazy cycle still owed
+    } else if (mode == M_LOG) {
         unprotect_all(b);
         copy_all(b);                  // correct data first...
-        arm_all(b);                   // ...then watch for reads
+        arm_all(b, 0);                // ...then watch for reads
     } else { /* M_LAZY */
         if (b->faulted * HOT_DEN >= (LONG)b->npages * HOT_NUM && b->eager_left == 0)
             b->eager_left = BACKOFF_CYCLES;               // too hot: copy eagerly a while
         b->faulted = 0;
         if (b->eager_left > 0) { b->eager_left--; unprotect_all(b); copy_all(b); }
-        else arm_all(b);                                  // nothing copied; owed on touch
+        else arm_all(b, 1);                               // nothing copied; owed on touch
     }
     ReleaseSRWLockExclusive(&b->lock);
 }
 
 /* Log mode only, for runtimes whose copy-back isn't a plain memcpy. */
 void lcb_before_copyback(int id) { Buf *b = &g_bufs[id]; AcquireSRWLockExclusive(&b->lock); unprotect_all(b); ReleaseSRWLockExclusive(&b->lock); }
-void lcb_after_copyback(int id)  { Buf *b = &g_bufs[id]; AcquireSRWLockExclusive(&b->lock); b->cycles++; if (g_mode != M_EAGER) arm_all(b); ReleaseSRWLockExclusive(&b->lock); }
+void lcb_after_copyback(int id)  { Buf *b = &g_bufs[id]; AcquireSRWLockExclusive(&b->lock); b->cycles++; if (g_mode != M_EAGER) arm_all(b, 0); ReleaseSRWLockExclusive(&b->lock); }
 
 /* Call before kernel/driver code reads [p, p+len) on the game's behalf. */
 void lcb_flush_range(int id, const void *p, size_t len) {
@@ -185,7 +210,7 @@ void lcb_flush_range(int id, const void *p, size_t len) {
     AcquireSRWLockExclusive(&b->lock);
     for (size_t pg = first; pg <= last && pg < b->npages; pg++)
         if (b->armed[pg]) {
-            if (g_mode == M_LAZY && b->lazy_ok) copy_page(b, pg);   // via alias if present
+            if (b->armed_lazy) copy_page(b, pg);   // via alias if present
             VirtualProtect(b->cpu + pg*PAGE, PAGE, PAGE_READWRITE, &o);
             b->armed[pg] = 0; b->faulted++;
         }
@@ -214,7 +239,7 @@ static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
 
         AcquireSRWLockExclusive(&b->lock);
         if (b->armed[p]) {
-            if (g_mode == M_LAZY && b->lazy_ok) copy_page(b, p);    // owed copy, page-granular
+            if (b->armed_lazy) copy_page(b, p);                     // owed copy, page-granular
             VirtualProtect(b->cpu + p*PAGE, PAGE, PAGE_READWRITE, &o);
             b->armed[p] = 0; b->faulted++;
             if (er->ExceptionInformation[0] == 0) {                 // read
@@ -241,6 +266,9 @@ void lcb_dump(const char *path) {
     FILE *f = fopen(tmp, "w"); if (!f) return;
     static const char *mn[] = { "eager", "log", "lazy" };
     fprintf(f, "# mode=%s frame=%lld\n", mn[g_mode], (long long)g_frame);
+    for (int m = 0; m < 3; m++)
+        if (g_ft_n[m])
+            fprintf(f, "# frametime %s: frames=%lld mean=%.3f ms max=%.3f ms\n", mn[m], g_ft_n[m], g_ft_sum[m] / (double)g_ft_n[m], g_ft_max[m]);
     fprintf(f, "name,size,cycles,reads,writes,first_read_frame,pages_read,pages_written,verdict\n");
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i]; size_t pr = 0, pw = 0;
@@ -260,21 +288,78 @@ void lcb_dump(const char *path) {
     MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);   // atomic-ish: never a torn CSV
 }
 
-static DWORD WINAPI dumper(LPVOID x) { (void)x; while (g_run) { Sleep(DUMP_INTERVAL_MS); lcb_dump(g_log_path); } return 0; }
-static void at_exit(void) { g_run = 0; lcb_dump(g_log_path); }
+/* ---- live control -------------------------------------------------------- */
+/* Switch modes while the game runs. Safe at any time: a buffer's current arming keeps its own
+ * rules until its next cycle (armed_lazy), and the next lcb_on_gpu_write for it repays any owed
+ * copy with a full copy before applying the new mode. Three ways to trigger it:
+ *   - code:      lcb_set_mode(M_EAGER | M_LOG | M_LAZY)
+ *   - hotkeys:   LCB_HOTKEYS=1, then Ctrl+Shift+F9 = eager, F10 = log, F11 = lazy, F12 = dump CSV now
+ *   - file:      LCB_CONTROL=<path>; write "eager", "log", "lazy" or "dump" into it (applied when the
+ *                file's modified time changes, and once at startup if it already exists)
+ * Each change is announced on stderr. The CSV header reports frame time per mode (needs lcb_frame()). */
+void lcb_set_mode(Mode m) {
+    if (m == g_mode) return;
+    static const char *mn[] = { "eager", "log", "lazy" };
+    if (m != M_EAGER) g_ever_active = 1;
+    g_mode = m;
+    fprintf(stderr, "copyback_engine: mode -> %s (frame %lld)\n", mn[m], (long long)g_frame);
+}
+Mode lcb_get_mode(void) { return g_mode; }
+
+static int parse_mode(const char *s, Mode *out) {
+    if (!_strnicmp(s, "eager", 5)) { *out = M_EAGER; return 1; }
+    if (!_strnicmp(s, "log", 3))   { *out = M_LOG;   return 1; }
+    if (!_strnicmp(s, "lazy", 4))  { *out = M_LAZY;  return 1; }
+    return 0;
+}
+
+static DWORD WINAPI control(LPVOID x) {
+    (void)x;
+    const char *hk = getenv("LCB_HOTKEYS"), *cf = getenv("LCB_CONTROL");
+    int hotkeys = hk && hk[0] == '1';
+    static const int keys[4] = { VK_F9, VK_F10, VK_F11, VK_F12 };
+    int prev[4] = { 0, 0, 0, 0 };
+    FILETIME last = { 0, 0 };
+    while (g_run) {
+        if (hotkeys && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            for (int k = 0; k < 4; k++) {
+                int down = (GetAsyncKeyState(keys[k]) & 0x8000) != 0;
+                if (down && !prev[k]) { if (k < 3) lcb_set_mode((Mode)k); else lcb_dump(g_log_path); }   // edge-triggered
+                prev[k] = down;
+            }
+        } else memset(prev, 0, sizeof prev);
+        if (cf) {
+            WIN32_FILE_ATTRIBUTE_DATA d;
+            if (GetFileAttributesExA(cf, GetFileExInfoStandard, &d) && CompareFileTime(&d.ftLastWriteTime, &last) != 0) {
+                last = d.ftLastWriteTime;
+                char buf[32] = { 0 }; FILE *f = fopen(cf, "r");
+                if (f) { fgets(buf, sizeof buf, f); fclose(f); }
+                Mode m;
+                if (parse_mode(buf, &m)) lcb_set_mode(m);
+                else if (!_strnicmp(buf, "dump", 4)) lcb_dump(g_log_path);
+            }
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
+static DWORD WINAPI dumper(LPVOID x) { (void)x; while (g_run) { Sleep(DUMP_INTERVAL_MS); if (g_ever_active) lcb_dump(g_log_path); } return 0; }
+static void at_exit(void) { g_run = 0; if (g_ever_active) lcb_dump(g_log_path); }
 
 void lcb_init(void) {
     const char *m = getenv("LCB_MODE");
-    if (m && !_stricmp(m, "log"))  g_mode = M_LOG;
-    if (m && !_stricmp(m, "lazy")) g_mode = M_LAZY;
+    Mode initial; if (m && parse_mode(m, &initial)) g_mode = initial;
+    if (g_mode != M_EAGER) g_ever_active = 1;
     const char *l = getenv("LCB_LOG"); if (l) strncpy(g_log_path, l, MAX_PATH - 1);
     const char *u = getenv("LCB_ALLOW_UNSAFE_LAZY"); g_unsafe = u && u[0] == '1';
     load_allow();
-    if (g_mode != M_EAGER) {
-        AddVectoredExceptionHandler(1, handler);
-        CreateThread(NULL, 0, dumper, NULL, 0, NULL);
-        atexit(at_exit);
-    }
+    // Always installed now: the mode can change live. Costs nothing while no page is armed
+    // (the handler only acts on addresses inside registered buffers).
+    AddVectoredExceptionHandler(1, handler);
+    CreateThread(NULL, 0, dumper, NULL, 0, NULL);
+    CreateThread(NULL, 0, control, NULL, 0, NULL);
+    atexit(at_exit);
 }
 
 /* Suggested rollout:

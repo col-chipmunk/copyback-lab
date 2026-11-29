@@ -16,11 +16,12 @@ def lazy(name, inc, gpu_wrote, h="harness_lazy.c"):
 '''
 
 
-def engine(name, mode, alias, h="harness_lazy.c", unsafe=False):
+def engine(name, mode, alias, h="harness_lazy.c", unsafe=False, toggle=False):
     # USE_ALIAS 2 = the harness calls the engine's lcb_alloc_aliased() helper
     unsafe_env = '_putenv("LCB_ALLOW_UNSAFE_LAZY=1"), ' if unsafe else ''
+    toggle_def = '#define TOGGLE 1\n' if toggle else ''
     return f'''#include "../copyback_engine.c"
-#define V_NAME "{name}"
+{toggle_def}#define V_NAME "{name}"
 {ENG_REG}
 #define GPU_WROTE(id) lcb_on_gpu_write(id)
 #define USE_ALIAS {2 if alias else 0}
@@ -57,6 +58,10 @@ files = {
     "t_stress_engine_eager.c": engine("engine_eager", "eager", False, "harness_stress.c"),
     "t_stress_engine_lazy.c": engine("engine_lazy", "lazy", False, "harness_stress.c"),
     "t_stress_engine_lazy_unsafe.c": engine("engine_lazy_unsafe", "lazy", False, "harness_stress.c", unsafe=True),
+    # live toggle: one run switches lazy -> eager -> log -> lazy -> eager under load, 80 frames each
+    "t_toggle_engine.c": engine("engine_toggle", "eager", True, "harness_stress.c", toggle=True),
+    # LCB_CONTROL file switching
+    "t_control.c": '#include "../copyback_engine.c"\n#include "harness_control.c"\n',
     "t_stress_engine_lazy_alias.c": engine("engine_lazy_alias", "lazy", True, "harness_stress.c"),
 }
 for fn, body in files.items():

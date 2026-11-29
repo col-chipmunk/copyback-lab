@@ -12,7 +12,11 @@
 
 #define NW 4
 #define FRAMES 400
+#ifdef TOGGLE
+#define PHASE2 1000000      // no scene change: the toggle build compares modes on one steady workload
+#else
 #define PHASE2 200
+#endif
 #define PG 4096
 
 typedef enum { K_NEVER, K_SPARSE, K_MEDIUM, K_HOT } Kind;
@@ -100,6 +104,10 @@ int main(void) {
     HANDLE th[NW]; for (int i = 0; i < NW; i++) th[i] = CreateThread(NULL, 0, worker, (LPVOID)(INT_PTR)i, 0, NULL);
     static double hook[FRAMES], tot[FRAMES];
     for (int f = 1; f <= FRAMES; f++) {
+#ifdef TOGGLE
+        { static const Mode sched[5] = { M_LAZY, M_EAGER, M_LOG, M_LAZY, M_EAGER };   // 80 frames each
+          if ((f - 1) % 80 == 0) lcb_set_mode(sched[(f - 1) / 80]); }
+#endif
         for (int i = 0; i < g_nb; i++) stamp(&g_b[i], (uint32_t)f);       // fake GPU work, untimed
         double t0 = now_ms();
         for (int i = 0; i < g_nb; i++) GPU_WROTE(g_b[i].id);
@@ -108,6 +116,9 @@ int main(void) {
         while (g_done < NW) YieldProcessor();
         double t2 = now_ms();
         hook[f - 1] = t1 - t0; tot[f - 1] = t2 - t0;
+#ifdef TOGGLE
+        lcb_frame();
+#endif
     }
     // staleness: never-read buffers must still be correct on a late read
     int stale = 0;
@@ -118,8 +129,19 @@ int main(void) {
     LONG64 wrong = 0, reads = 0; for (int i = 0; i < NW; i++) { wrong += g_wrong[i]; reads += g_reads[i]; }
     static double sorted[FRAMES]; memcpy(sorted, tot, sizeof tot); qsort(sorted, FRAMES, sizeof(double), cmp);
     printf("worker reads=%lld  WRONG=%lld  late-read stale on never-read buffers=%d\n", reads, wrong, stale);
+#ifdef TOGGLE
+    { static const char *sn[5] = { "lazy", "eager", "log", "lazy", "eager" };
+      for (int s = 0; s < 5; s++)
+          printf("segment %d (%-5s, frames %3d-%3d): hook %6.2f ms, frame total %6.2f ms\n", s + 1, sn[s], s * 80 + 11, s * 80 + 80,
+                 mean(hook, s * 80 + 10, s * 80 + 80), mean(tot, s * 80 + 10, s * 80 + 80));
+      lcb_dump("toggle_log.csv");
+      FILE *f = fopen("toggle_log.csv", "r"); char line[256];
+      while (f && fgets(line, sizeof line, f)) if (line[0] == '#' && strstr(line, "frametime")) fputs(line, stdout);
+      if (f) fclose(f); }
+#else
     printf("phase 1 (frames 50-200,  hot=read, sparse=sparse): hook %.2f ms, frame total %.2f ms\n", mean(hook, 49, PHASE2), mean(tot, 49, PHASE2));
     printf("phase 2 (frames 250-400, hot=idle, sparse=read all): hook %.2f ms, frame total %.2f ms\n", mean(hook, PHASE2 + 49, FRAMES), mean(tot, PHASE2 + 49, FRAMES));
+#endif
     printf("frame total over all %d frames: mean %.2f ms, p99 %.2f ms, max %.2f ms\n", FRAMES, mean(tot, 0, FRAMES), sorted[(int)(FRAMES * 0.99)], sorted[FRAMES - 1]);
     return 0;
 }
