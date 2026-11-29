@@ -20,7 +20,9 @@ static uint8_t *alloc_priv(void) { return VirtualAlloc(NULL, SZ, MEM_COMMIT | ME
 static TB make_buf(const char *name) {
     TB t; memset(&t, 0, sizeof t);
     t.gpu = alloc_priv();
-#if USE_ALIAS
+#if USE_ALIAS == 2
+    lcb_alloc_aliased(SZ, (void **)&t.cpu, (void **)&t.alias);   // engine's own helper
+#elif USE_ALIAS
     HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)SZ, NULL);
     t.cpu   = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
     t.alias = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SZ);

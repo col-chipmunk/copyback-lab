@@ -13,17 +13,21 @@
 //   LCB_ALLOW=<file>   in lazy mode, only buffers whose name appears (one per line)
 //                      are lazy; the rest stay eager. Build this from a log run.
 //   LCB_LOG=<path>     CSV output (default copyback_log.csv), rewritten every 30 s
+//   LCB_ALLOW_UNSAFE_LAZY=1   allow lazy on buffers with no alias view (racy; see below)
 //
 // SINGLE HOOK: replace the runtime's copy-back with lcb_on_gpu_write(id). It performs
 // the copy itself according to the mode. (If the runtime's copy is more than a plain
 // memcpy, use lcb_before_copyback/lcb_after_copyback in log mode instead.)
 //
-// RACE-FREE COPY: if the game's buffer is backed by a section (CreateFileMapping),
-// map a second view and pass it as `alias` to lcb_register. The handler then copies
-// through the alias while the game's view is still NOACCESS, and only unprotects
-// afterwards, so another thread can never read a half-copied page. With alias==NULL
-// it falls back to unprotect-then-copy, which has a small window; fine for logging,
-// avoid for lazy mode on multi-threaded readers.
+// ALIAS VIEW (required for lazy mode): the game's buffer must be backed by a section so a
+// second view can be mapped. Use lcb_alloc_aliased() to create such a buffer and pass the
+// second view as `alias` to lcb_register. The handler then copies through the alias while
+// the game's view is still NOACCESS, and only unprotects afterwards, so another thread can
+// never read a half-copied page (stress test: 0 wrong reads in 6.9 M).
+// A buffer registered WITHOUT an alias stays eager in lazy mode (with a stderr note) because
+// the unprotect-then-copy fallback returns wrong data to concurrent readers (0.02-0.08% of
+// reads in the stress test). Set LCB_ALLOW_UNSAFE_LAZY=1 to force it anyway, e.g. for
+// single-threaded readers or measurements. Call lcb_init() BEFORE lcb_register().
 
 #include <windows.h>
 #include <stdio.h>
@@ -48,7 +52,8 @@ typedef struct {
     uint8_t *alias;          // optional second view of the same memory (writable)
     const uint8_t *gpu;      // where the GPU wrote
     size_t size, npages;
-    int lazy_ok;             // allowlisted for lazy mode
+    int lazy_ok;             // lazy mode actually applies: allowlisted AND (alias view OR unsafe override)
+    int forced_eager;        // allowlisted but has no alias view, so it stays eager (see LCB_ALLOW_UNSAFE_LAZY)
     uint8_t *armed;          // log: watching; lazy: copy owed
     uint32_t *page_reads, *page_writes;
     LONG faulted;            // pages faulted this cycle
@@ -63,6 +68,7 @@ static Buf g_bufs[MAX_BUFS];
 static int g_n;
 static Mode g_mode = M_EAGER;
 static volatile LONG64 g_frame;
+static int g_unsafe;                 // LCB_ALLOW_UNSAFE_LAZY=1: allow lazy without an alias view (racy)
 static char g_log_path[MAX_PATH] = "copyback_log.csv";
 static volatile LONG g_run = 1;
 
@@ -89,13 +95,32 @@ static int allowed(const char *name) {
     return 0;
 }
 
+/* ---- alias helper -------------------------------------------------------- */
+/* Allocates `size` bytes (a multiple of 4096) backed by a pagefile section and maps it twice:
+ * hand *game_view to the game as its buffer, pass *alias_view to lcb_register. The alias is
+ * what makes lazy mode race-free. Returns 1 on success. Use this wherever the runtime creates
+ * the game-visible buffer; plain VirtualAlloc memory cannot be aliased after the fact. */
+int lcb_alloc_aliased(size_t size, void **game_view, void **alias_view) {
+    unsigned long long s = (unsigned long long)size;
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(s >> 32), (DWORD)s, NULL);
+    if (!h) return 0;
+    *game_view  = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    *alias_view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    CloseHandle(h);                       // the views keep the section alive
+    return *game_view && *alias_view;
+}
+
 /* ---- registration ------------------------------------------------------- */
 int lcb_register(const char *name, void *cpu, void *alias, const void *gpu, size_t size) {
     Buf *b = &g_bufs[g_n];
     strncpy(b->name, name, sizeof b->name - 1);
     b->cpu = cpu; b->alias = alias; b->gpu = gpu;
     b->size = size; b->npages = size / PAGE; b->first_read_frame = -1;
-    b->lazy_ok = allowed(b->name);
+    int wanted = allowed(b->name);
+    b->lazy_ok = wanted && (alias != NULL || g_unsafe);
+    b->forced_eager = wanted && !b->lazy_ok;
+    if (b->forced_eager && g_mode == M_LAZY)
+        fprintf(stderr, "copyback_engine: %s has no alias view; staying eager (copy-through-alias is the only race-free lazy path)\n", b->name);
     b->armed = calloc(b->npages, 1);
     b->page_reads = calloc(b->npages, 4);
     b->page_writes = calloc(b->npages, 4);
@@ -220,7 +245,8 @@ void lcb_dump(const char *path) {
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i]; size_t pr = 0, pw = 0;
         for (size_t p = 0; p < b->npages; p++) { pr += b->page_reads[p] != 0; pw += b->page_writes[p] != 0; }
-        const char *v = g_mode != M_LOG ? "-" : b->reads == 0 ? "never_read(candidate)" :
+        const char *v = g_mode == M_LAZY ? (b->forced_eager ? "eager(no_alias)" : b->lazy_ok ? "lazy" : "eager(not_allowlisted)")
+                      : g_mode != M_LOG ? "-" : b->reads == 0 ? "never_read(candidate)" :
                         b->reads > b->cycles / 2 ? "hot(keep_eager)" : "sparse(lazy_ok)";
         fprintf(f, "%s,%zu,%lld,%lld,%lld,%lld,%zu,%zu,%s\n", b->name, b->size, b->cycles,
                 b->reads, b->writes, b->first_read_frame, pr, pw, v);
@@ -242,6 +268,7 @@ void lcb_init(void) {
     if (m && !_stricmp(m, "log"))  g_mode = M_LOG;
     if (m && !_stricmp(m, "lazy")) g_mode = M_LAZY;
     const char *l = getenv("LCB_LOG"); if (l) strncpy(g_log_path, l, MAX_PATH - 1);
+    const char *u = getenv("LCB_ALLOW_UNSAFE_LAZY"); g_unsafe = u && u[0] == '1';
     load_allow();
     if (g_mode != M_EAGER) {
         AddVectoredExceptionHandler(1, handler);

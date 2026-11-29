@@ -93,6 +93,15 @@ All three use the same trick. When the GPU finishes writing a buffer, instead of
 - **Fault cost.** Each fault costs a few microseconds. That is fine for rare reads and a regression for buffers read every frame.
 - **Coverage.** A buffer unread in one test run may be read in a menu, a save, or a rare scene. Run a logger across varied play before enabling any lazy mode.
 
+## Alias view: the default for lazy mode
+
+`copyback_engine.c` only runs lazy mode on buffers that have an alias view, because the stress test showed that every other lazy path hands wrong data to concurrent readers. In practice:
+
+- Create the game-visible buffer with `lcb_alloc_aliased(size, &game_view, &alias_view)` (a pagefile-backed section mapped twice), give `game_view` to the game, and pass `alias_view` to `lcb_register`. Call `lcb_init()` before `lcb_register`.
+- A buffer registered without an alias stays eager in lazy mode and prints one stderr note per buffer. The CSV verdict column reads `lazy`, `eager(no_alias)` or `eager(not_allowlisted)`, so you can see exactly which buffers are really lazy.
+- `LCB_ALLOW_UNSAFE_LAZY=1` overrides this and runs lazy on un-aliased buffers anyway. It is racy with several reader threads; use it only for measurements or single-threaded readers.
+- If the runtime cannot allocate the game's buffers as sections (for example, memory handed out by the game itself with `VirtualAlloc`), lazy mode will not apply to them, and the logger is still useful for finding what to do with them.
+
 ## Recommended workflow
 
 1. Run `copyback_engine.c` with `LCB_MODE=log` over varied play. Read the CSV. Each buffer gets a verdict: `never_read`, `sparse` or `hot`.
@@ -120,7 +129,7 @@ Results from one run (Windows 11, `us` = microseconds per cycle; plain eager mem
 | lazy_a (whole) | 0 | 0 / 64 | 72 us | 1.5 us | 72 us | 213 |
 | lazy_b (paged) | 0 | 63 / 64 | 5.4 us, stayed lazy | 1.5 us | 6.9 us | 113 |
 | lazy_c (adaptive) | 0 | 63 / 64 | 5.9 us, stayed lazy | 1.5 us | 6.8 us | 108 |
-| engine, lazy, no alias | 0 | 63 / 64 | 6.1 us | 1.5 us | 7.3 us | 149 |
+| engine, lazy, no alias (unsafe override) | 0 | 63 / 64 | 6.3 us | 1.4 us | 8.2 us | 115 |
 | engine, lazy, alias view | 0 | 63 / 64 | 5.0 us | 1.3 us | 6.5 us | **0** |
 | engine, log mode | 0 | 63 / 64 | 73 us | 73 us | 257 us | 0 |
 
@@ -147,8 +156,11 @@ Bugs these tests caught and that are now fixed: the engine's no-alias lazy path 
 | lazy_a (whole) | 2,696,906 (39%) | 10.31 ms | 13.25 ms | 15.9 / 16.5 ms |
 | lazy_b (paged) | 5,148 | 2.35 ms | 4.25 ms | 11.5 / 50.2 ms |
 | lazy_c (adaptive) | 3,803 | 2.11 ms | 3.78 ms | 11.2 / 39.3 ms |
-| engine, lazy, no alias | 1,118 | 1.70 ms | 4.41 ms | 10.6 / 68.9 ms |
-| engine, lazy, alias view | **0** | **0.91 ms** | **3.06 ms** | **3.8** / 43.2 ms |
+| engine, lazy, no alias, `LCB_ALLOW_UNSAFE_LAZY=1` | 1,049 | 2.56 ms | 4.52 ms | 11.8 / 73.1 ms |
+| engine, lazy, no alias (default: stays eager) | 0 | 7.53 ms | 8.10 ms | 10.8 / 12.1 ms |
+| engine, lazy, alias view | **0** | **0.90 ms** | **3.32 ms** | **7.0** / 43.5 ms |
+
+(The engine rows are from a re-run after the alias view became the default, so they differ slightly from the first run; p99 and max vary run to run.)
 
 Phase 1 is the steady state with mostly idle buffers; phase 2 is after the scene change. Late reads of never-read buffers were correct in every variant.
 

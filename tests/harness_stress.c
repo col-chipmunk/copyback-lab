@@ -27,7 +27,9 @@ static void add_bufs(Kind k, size_t size, int count) {
         SB *b = &g_b[g_nb]; memset(b, 0, sizeof *b);
         b->kind = k; b->size = size; b->np = size / PG;
         b->gpu = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-#if USE_ALIAS
+#if USE_ALIAS == 2
+        lcb_alloc_aliased(size, (void **)&b->cpu, (void **)&b->alias);   // engine's own helper
+#elif USE_ALIAS
         HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
         b->cpu   = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
         b->alias = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
