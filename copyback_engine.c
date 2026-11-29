@@ -434,7 +434,10 @@ static DWORD WINAPI control(LPVOID x) {
     int hotkeys = hk && hk[0] == '1';
     static const int keys[4] = { VK_F9, VK_F10, VK_F11, VK_F12 };
     int prev[4] = { 0, 0, 0, 0 };
-    FILETIME last = { 0, 0 };
+    // Control-file state. A command is acted on only once the file has looked identical (modified time AND
+    // content) on two consecutive polls, so a half-written file (truncated, not yet filled, same mtime tick)
+    // is never mistaken for a finished command. It is re-acted on whenever time or content changes.
+    FILETIME seen_t = { 0, 0 }, acted_t = { 0, 0 }; char seen_buf[32] = { 0 }, acted_buf[32] = { 0 };
     while (g_run) {
         if (hotkeys && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
             for (int k = 0; k < 4; k++) {
@@ -445,13 +448,18 @@ static DWORD WINAPI control(LPVOID x) {
         } else memset(prev, 0, sizeof prev);
         if (cf) {
             WIN32_FILE_ATTRIBUTE_DATA d;
-            if (GetFileAttributesExA(cf, GetFileExInfoStandard, &d) && CompareFileTime(&d.ftLastWriteTime, &last) != 0) {
-                last = d.ftLastWriteTime;
+            if (GetFileAttributesExA(cf, GetFileExInfoStandard, &d)) {
                 char buf[32] = { 0 }; FILE *f = fopen(cf, "r");
                 if (f) { fgets(buf, sizeof buf, f); fclose(f); }
-                Mode m;
-                if (parse_mode(buf, &m)) lcb_set_mode(m);
-                else if (first_word_is(buf, "dump")) lcb_dump(g_log_path);
+                int settled = CompareFileTime(&d.ftLastWriteTime, &seen_t) == 0 && !strcmp(buf, seen_buf);
+                int fresh = CompareFileTime(&d.ftLastWriteTime, &acted_t) != 0 || strcmp(buf, acted_buf);
+                if (settled && fresh) {
+                    acted_t = d.ftLastWriteTime; strcpy(acted_buf, buf);
+                    Mode m;
+                    if (parse_mode(buf, &m)) lcb_set_mode(m);
+                    else if (first_word_is(buf, "dump")) lcb_dump(g_log_path);
+                }
+                seen_t = d.ftLastWriteTime; strcpy(seen_buf, buf);
             }
         }
         Sleep(100);

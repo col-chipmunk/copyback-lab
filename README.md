@@ -114,7 +114,7 @@ The engine's mode can be switched while the game is running, so you can A/B fram
 |---|---|
 | Code | `lcb_set_mode(M_EAGER)`, `M_LOG` or `M_LAZY`; `lcb_get_mode()` reads it back |
 | Hotkeys | set `LCB_HOTKEYS=1`, then **Ctrl+Shift+F9** eager, **F10** log, **F11** lazy, **F12** write the CSV now |
-| Control file | set `LCB_CONTROL=<path>`, then write `eager`, `log`, `lazy` or `dump` into that file (it is applied when the file's modified time changes, and once at startup if the file already exists) |
+| Control file | set `LCB_CONTROL=<path>`, then write `eager`, `log`, `lazy` or `dump` into that file (it is acted on once the file's time and content have stayed the same for two consecutive 100 ms polls, so a half-written file is never taken for a command; it is re-acted on whenever either changes, and once at startup if the file already exists) |
 
 Each change is announced on stderr. Call `lcb_frame()` once per presented frame (from one thread): the CSV header then reports the mean and max frame time **per mode**, and a frame that spans a switch is discarded, so the toggle gives you its own comparison.
 

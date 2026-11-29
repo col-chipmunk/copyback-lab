@@ -5,6 +5,8 @@
 #include <string.h>
 
 static void put(const char *s) { FILE *f = fopen("control_cmd.txt", "w"); fputs(s, f); fclose(f); }
+// Writes the way a slow editor/script might: truncate, pause, then fill. The control thread must not act on the empty file.
+static void put_slowly(const char *s) { FILE *f = fopen("control_cmd.txt", "w"); fflush(f); Sleep(250); fputs(s, f); fclose(f); }
 
 int main(void) {
     remove("control_log.csv"); remove("control_cmd.txt");
@@ -35,7 +37,10 @@ int main(void) {
         printf("near-miss '%s' -> mode=%d (want unchanged 2) %s\n", near_miss[i], (int)lcb_get_mode(), same ? "ok" : "FAIL");
         if (!same) ok = 0;
     }
-    put("  Eager \r\n"); Sleep(450);                       // surrounding whitespace and case are fine
+    put_slowly("log"); Sleep(500);                       // half-written file: command must still land once it is complete
+    printf("slow write 'log' -> mode=%d (want 1) %s\n", (int)lcb_get_mode(), lcb_get_mode() == M_LOG ? "ok" : "FAIL");
+    if (lcb_get_mode() != M_LOG) ok = 0;
+    put("lazy"); Sleep(450); put("  Eager \r\n"); Sleep(450);    // surrounding whitespace and case are fine
     printf("'  Eager \\r\\n' -> mode=%d (want 0) %s\n", (int)lcb_get_mode(), lcb_get_mode() == M_EAGER ? "ok" : "FAIL");
     if (lcb_get_mode() != M_EAGER) ok = 0;
     printf("RESULT: %s\n", ok ? "PASS" : "FAIL");
