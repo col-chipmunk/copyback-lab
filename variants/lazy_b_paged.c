@@ -111,6 +111,7 @@ static LONG retry_if_accessible(uint8_t *a) {
 static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;   // execute (DEP) faults are never ours
     uint8_t *addr = (uint8_t *)ep->ExceptionRecord->ExceptionInformation[1];
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];

@@ -93,6 +93,7 @@ static void note_rip(Buf *b, uint64_t rip) {          // tiny top-N counter, loc
 static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    if (er->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;   // execute (DEP) faults are never ours
     uint8_t *a = (uint8_t *)er->ExceptionInformation[1];
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];

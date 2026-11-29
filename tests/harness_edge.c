@@ -83,7 +83,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);               // a crash must not eat the output
     // allowlist: everything except e8_excluded
     { FILE *f = fopen("edge_allow.txt", "w");
-      fputs("e1\ne2\ne3\ne4\ne7\ne8_allowed\ne10\ne11\ne14\nv_never\nv_hot\nv_sparse\nhooks_buf\ne15\n", f); fclose(f); }
+      fputs("e1\ne2\ne3\ne4\ne7\ne8_allowed\ne10\ne11\ne14\nv_never\nv_hot\nv_sparse\nhooks_buf\ne15\ne17_small\n", f); fclose(f); }
     _putenv("LCB_MODE=lazy"); _putenv("LCB_ALLOW=edge_allow.txt"); _putenv("LCB_LOG=edge_log.csv");
     lcb_init();
     printf("=== engine edge cases ===\n");
@@ -226,6 +226,13 @@ int main(void) {
       int tmp_left = GetFileAttributesA("edge_dump.csv.tmp") != INVALID_FILE_ATTRIBUTES;
       report("E16 concurrent dumps never produce a torn CSV and leave no .tmp", g_torn == 0 && g_reads_ok > 0 && !tmp_left,
              "reader saw %ld complete files, torn=%ld, tmp left behind=%d", g_reads_ok, g_torn, tmp_left); }
+
+    // E17: an allowlisted buffer smaller than one page cannot be protected; the CSV must say so (not "not_allowlisted")
+    { EB s = eb("e17_small", 100); for (size_t o = 0; o < 100; o++) s.gpu[o] = 0x37;
+      lcb_on_gpu_write(s.id); lcb_dump("edge_log.csv");
+      long long cy, rd_; char v[64]; int f = csv_row("edge_log.csv", "e17_small", &cy, &rd_, v, sizeof v);
+      report("E17 sub-page allowlisted buffer: stays eager, correct, and is labelled too_small",
+             f && !strcmp(v, "eager(too_small)") && rd(&s, 0) == 0x37 && rd(&s, 99) == 0x37, "verdict=%s first=0x%02x last=0x%02x", v, rd(&s, 0), rd(&s, 99)); }
 
     // E14: scale -- 128 MB, never read
     { size_t sz = 128u << 20; EB b = eb("e14", sz); fillpages(&b, 80);

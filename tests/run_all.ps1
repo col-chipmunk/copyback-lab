@@ -2,6 +2,7 @@
 # Usage (from tests\):  powershell -File run_all.ps1 [-Filter pattern] [-TimeoutSec 300]
 param([string]$Filter = "*", [int]$TimeoutSec = 300)
 Set-Location $PSScriptRoot
+Remove-Item "out\report.txt" -ErrorAction SilentlyContinue      # never let an old report pass for this run's
 $buildOut = cmd /c ".\build.bat" 2>&1
 $buildCode = $LASTEXITCODE
 $buildOut | Select-String "FAILED" | ForEach-Object { Write-Host $_.Line }

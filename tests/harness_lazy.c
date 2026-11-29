@@ -49,10 +49,10 @@ static TB make_buf_sz(const char *name, size_t size) {
 }
 static TB make_buf(const char *name) { return make_buf_sz(name, SZ); }
 
-static volatile LONG g_t6_done;
+static volatile LONG g_t6_done, g_t7_done;
 static DWORD WINAPI watchdog(LPVOID a) {        // an unconditional-retry handler loops forever on a foreign fault
-    (void)a; Sleep(5000);
-    if (!g_t6_done) { printf("  [FAIL] T6 hung: handler retried a fault it did not own (infinite fault loop)\n"); fflush(stdout); ExitProcess(2); }
+    volatile LONG *done = (volatile LONG *)a; Sleep(5000);
+    if (!*done) { printf("  [FAIL] %s hung: handler retried a fault it did not own (infinite fault loop)\n", done == &g_t6_done ? "T6" : "T7"); fflush(stdout); ExitProcess(2); }
     return 0;
 }
 static void gpu_fill(TB *t, int gen) { for (int p = 0; p < NP; p++) memset(t->gpu + (size_t)p * 4096, expv(gen, p), 4096); }
@@ -103,12 +103,22 @@ int main(void) {
       } }
 
     // T6: a fault inside a registered range that the engine does NOT own must reach the game
-    { TB t = make_buf("t6"); DWORD o; HANDLE wd = CreateThread(NULL, 0, watchdog, NULL, 0, NULL); (void)wd;
+    { TB t = make_buf("t6"); DWORD o; HANDLE wd = CreateThread(NULL, 0, watchdog, (LPVOID)&g_t6_done, 0, NULL); (void)wd;
       VirtualProtect(t.cpu + 3 * 4096, 4096, PAGE_NOACCESS, &o);   // the game changes protection itself; nothing is armed
       int caught = 0; __try { (void)rd(&t, 3, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { caught = 1; }
       g_t6_done = 1;
       printf("T6 foreign fault inside a registered range: %s\n", caught ? "reached the game's handler" : "SWALLOWED by the copy-back handler");
       expect("T6 foreign fault must not be swallowed", caught); }
+
+    // T7: an execute (DEP) fault on a readable, writable, non-executable page inside a registered range. The page is
+    // accessible for read/write, so a handler that retries "accessible" pages loops forever; it must pass the fault on.
+    { TB t = make_buf("t7"); HANDLE wd = CreateThread(NULL, 0, watchdog, (LPVOID)&g_t7_done, 0, NULL); (void)wd;
+      t.cpu[2 * 4096] = 0xC3;                                      // 'ret', on a PAGE_READWRITE page
+      void (*fn)(void) = (void (*)(void))(t.cpu + 2 * 4096);
+      int caught = 0; __try { fn(); } __except (EXCEPTION_EXECUTE_HANDLER) { caught = 1; }
+      g_t7_done = 1;
+      printf("T7 DEP fault inside a registered range: %s\n", caught ? "reached the game's handler" : "executed?!");
+      expect("T7 execute fault must not be retried or swallowed", caught); }
 
     // T1 correctness, random reads
     { TB t = make_buf("t1"); unsigned s = 12345; int bad = 0;

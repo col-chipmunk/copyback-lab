@@ -65,6 +65,7 @@ typedef struct {
     int arm_failed;          // times VirtualProtect(NOACCESS) failed for this buffer
     int lazy_ok;             // lazy mode actually applies: allowlisted AND (alias view OR unsafe override)
     int forced_eager;        // allowlisted but has no alias view, so it stays eager (see LCB_ALLOW_UNSAFE_LAZY)
+    int too_small;           // allowlisted but smaller than one whole page: nothing protectable, always eager
     uint8_t *armed;          // log: watching; lazy: copy owed
     uint32_t *page_reads, *page_writes;
     LONG faulted;            // pages faulted this cycle
@@ -171,7 +172,9 @@ int lcb_register(const char *name, void *cpu, void *alias, const void *gpu, size
     if (pe > pb) { b->pbase = (uint8_t *)pb; plen = pe - pb; b->head = pb - s; b->tail = e - pe; }
     else { b->pbase = NULL; b->head = size; b->tail = 0; }      // too small to protect any whole page
     b->npages = plen / PAGE;
-    int wanted = allowed(b->name) && b->npages > 0;
+    int allow = allowed(b->name);
+    b->too_small = allow && b->npages == 0;
+    int wanted = allow && b->npages > 0;
     b->lazy_ok = wanted && (alias != NULL || g_unsafe);
     b->forced_eager = wanted && !b->lazy_ok;
     if (b->forced_eager && g_mode == M_LAZY)
@@ -313,6 +316,9 @@ static void note_rip(Buf *b, uint64_t rip) {
 static LONG CALLBACK handler(PEXCEPTION_POINTERS ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    // ExceptionInformation[0]: 0 = read, 1 = write, 8 = execute (DEP). Only reads and writes can be ours. An execute
+    // fault on a read/write page is never fixed by unprotecting it, and "retry, the page is accessible" would loop forever.
+    if (er->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;
     uint8_t *a = (uint8_t *)er->ExceptionInformation[1];
     for (int i = 0; i < g_n; i++) {
         Buf *b = &g_bufs[i];
@@ -369,10 +375,10 @@ void lcb_dump(const char *path) {
         for (size_t p = 0; p < b->npages; p++) { pr += b->page_reads[p] != 0; pw += b->page_writes[p] != 0; }
         char name[sizeof b->name]; memcpy(name, b->name, sizeof name);
         size_t size = b->size; LONG64 cycles = b->cycles, reads = b->reads, writes = b->writes, first = b->first_read_frame;
-        int forced = b->forced_eager, lazy_ok = b->lazy_ok, arm_failed = b->arm_failed;
+        int forced = b->forced_eager, lazy_ok = b->lazy_ok, arm_failed = b->arm_failed, tiny = b->too_small;   // not "small": that is a macro in rpcndr.h
         memcpy(rips[i], b->rips, sizeof rips[i]);
         ReleaseSRWLockExclusive(&b->lock);
-        const char *v = mode == M_LAZY ? (forced ? "eager(no_alias)" : lazy_ok ? "lazy" : "eager(not_allowlisted)")
+        const char *v = mode == M_LAZY ? (forced ? "eager(no_alias)" : lazy_ok ? "lazy" : tiny ? "eager(too_small)" : "eager(not_allowlisted)")
                       : mode != M_LOG ? "-" : arm_failed ? "unobservable(VirtualProtect_failed)" : reads == 0 ? "never_read(candidate)" :
                         reads > cycles / 2 ? "hot(keep_eager)" : "sparse(lazy_ok)";
         fprintf(f, "%s,%zu,%lld,%lld,%lld,%lld,%zu,%zu,%s\n", name, size, cycles, reads, writes, first, pr, pw, v);
