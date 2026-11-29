@@ -6,3 +6,6 @@ tests/control_cmd.txt
 *.exe
 *.pdb
 *.ilk
+tests/edge_*.txt
+tests/edge_*.bin
+tests/*.tmp
